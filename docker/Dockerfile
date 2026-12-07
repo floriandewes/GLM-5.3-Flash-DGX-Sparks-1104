@@ -102,6 +102,7 @@ RUN shopt -s nullglob \
  && for p in "${patches[@]}"; do \
       echo "apply ${p##*/}"; git apply --check "${p}" && git apply "${p}" || exit 1; \
     done \
+ && zig test zig/src/server/rank_park_policy.zig \
  && echo "${#patches[@]} engine patch(es) applied" \
  && git status --short | sed -n '1,50p'
 

@@ -316,3 +316,12 @@ MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-100}"
 IMAGE_FREE_GIB="${IMAGE_FREE_GIB:-40}"
 MODEL_FREE_GIB="${MODEL_FREE_GIB:-180}"
 DFLASH2_FREE_GIB="${DFLASH2_FREE_GIB:-10}"
+
+# Rank park reaches both containers. Empty stays empty; local.sh sets the values.
+export TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+export TF_PARK_HOLDER="${TF_PARK_HOLDER:-glm}"
+export TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
+export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
+export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
+export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
+

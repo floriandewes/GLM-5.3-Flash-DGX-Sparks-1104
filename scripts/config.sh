@@ -308,7 +308,9 @@ MEMGUARD_INTERVAL_S="${MEMGUARD_INTERVAL_S:-2}"
 # --- checks and timeouts -----------------------------------------------------------------------------------------------
 DRY_RUN="${DRY_RUN:-0}"                          # 1: print the plan; no Docker, ssh, GPU, download or file change
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-2400}"             # seconds for the API to come up (digest, load, graphs)
-SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-180}"
+# A parked boot listens before the weights load. The smoke completion is that load,
+# about twenty minutes the first time, and the curl has to stay up until the reply.
+SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-2700}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-45}"               # docker stop grace: rank 0 drains for TF_DRAIN_S (20 s) first
 # Memory a Spark must have available before a start, counted as the engine counts it (MemAvailable plus the parked
 # per-CPU pages; scripts/memavail.sh). The model is about 82 GiB a rank, and the reserve and the KV pool come on top.

@@ -443,6 +443,18 @@ index b8eada986..01a7b8c5c 100644
      const extra: u64 = (if (o.drafter != null) dflash.ring_bytes else 0) + if (own.e.images) |v| v.streamBytes() else @as(usize, 0);
      own.layout = if (set.pages) try pages_mod.layout(gpa, own.e, extra) else null;
      if (own.share > 0) if (own.layout) |*l| { // TF_KV_SHARE: the plan counts each kept state's slot
+diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
+index 7a2aac4ef..23d798902 100644
+--- a/zig/src/families/glm/cuda_pages.zig
++++ b/zig/src/families/glm/cuda_pages.zig
+@@ -46,6 +46,7 @@ fn pagedState(e: *const Engine, at: state.Paged) !fw.State {
+ 
+ /// TF_KV_SHARE: a kept state's slot (`e.share_pages`: its prefix's pages left to the store), at the window's last mark.
+ pub fn shareSlot(e: *const Engine) u64 {
++    if (!e.heavy) return 0;
+     return e.stateBytes(e.capacity - e.capacity % @import("cuda_native.zig").snap_grid);
+ }
+ 
 diff --git a/zig/src/families/glm/cuda_rank_park.zig b/zig/src/families/glm/cuda_rank_park.zig
 new file mode 100644
 index 000000000..be0c32223
@@ -673,6 +685,19 @@ index 000000000..be0c32223
 +        _ = std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
 +    }
 +}
+diff --git a/zig/src/families/glm/cuda_snapshots.zig b/zig/src/families/glm/cuda_snapshots.zig
+index 0ffc03c35..2b0bf8c7e 100644
+--- a/zig/src/families/glm/cuda_snapshots.zig
++++ b/zig/src/families/glm/cuda_snapshots.zig
+@@ -32,6 +32,8 @@ pub fn agree(e: anytype, budget: u64) !void {
+ }
+ 
+ pub fn bytes(e: anytype, at: usize) u64 {
++    // Parked boot has no sequence. e.cur is undefined, and copying it is a 0xAA fault.
++    if (!e.heavy) return 0;
+     const head: ?usize = if (e.mtp) @min(e.capacity, std.math.add(usize, at, @import("cuda_state.zig").window_rows) catch return std.math.maxInt(u64)) else null;
+     // a paged sequence holds its request's rows: its prefix is counted to the capacity, in a window's bytes
+     const n = layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch return std.math.maxInt(u64);
 diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
 index cdd9407c2..45f9ce528 100644
 --- a/zig/src/native/cuda.zig

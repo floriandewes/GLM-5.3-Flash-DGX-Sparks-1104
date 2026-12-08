@@ -699,10 +699,10 @@ index 0ffc03c35..2b0bf8c7e 100644
      // a paged sequence holds its request's rows: its prefix is counted to the capacity, in a window's bytes
      const n = layout.Plan.size(&e.cur.st, &e.c, e.capacity, at, head, heldPages(e, at)) catch return std.math.maxInt(u64);
 diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
-index cdd9407c2..45f9ce528 100644
+index cdd9407c2..6e7ffa57e 100644
 --- a/zig/src/native/cuda.zig
 +++ b/zig/src/native/cuda.zig
-@@ -346,7 +346,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+@@ -346,15 +346,19 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
      };
      var served = try drafted.wrap(F, a, gpa, io, loaded, o, problem) orelse return null;
      defer if (!opened) served.close(gpa);
@@ -711,8 +711,21 @@ index cdd9407c2..45f9ce528 100644
 +    if (parkBoot()) model += parkWeightBytes();
      const after = try pool(a, io, &g.ctx, problem) orelse return null;
      family_memory.noteParked(after, "the CUDA memory budget");
++    // room() does not subtract model: resident weights are already out of MemAvailable. A parked boot
++    // has not loaded them, so the page plan leaves TF_PARK_WEIGHT_GIB free or the first completion OOMs.
++    const open_room = after.room(model) -| if (parkBoot()) parkWeightBytes() else 0;
      const L = @TypeOf(loaded); // a family's Loaded may leave out a learner and a lone driver
-@@ -575,3 +576,15 @@ test {
+     const learn_bytes: usize = if (@hasField(L, "learn_bytes")) loaded.learn_bytes else 0;
+-    const host_cache = try kv_pages.placeHost(F, a, loaded, o, after.room(model), @intCast(window), served.stream_bytes, problem) orelse return null;
++    const host_cache = try kv_pages.placeHost(F, a, loaded, o, open_room, @intCast(window), served.stream_bytes, problem) orelse return null;
+     // The old floor sizes staging only; the final cache follows stream admission.
+     const staging_budget = if (host_cache and @hasDecl(F, "snap_save")) budget.hostCacheBytes(a, io, o.prompt_cache_gib orelse 8, std.math.maxInt(u64), 0, false) else 0;
+-    var room = try @import("cuda_startup_costs.zig").room(a, served.prepare, try kv_pages.startupRoom(F, a, loaded, o, after.room(model), staging_budget, problem) orelse return null, problem) orelse return null;
++    var room = try @import("cuda_startup_costs.zig").room(a, served.prepare, try kv_pages.startupRoom(F, a, loaded, o, open_room, staging_budget, problem) orelse return null, problem) orelse return null;
+     var low: []const u8 = ""; // names the rank whose room bounds the streams, when it is not this one
+     if (@hasField(@TypeOf(loaded), "peer_room")) if (loaded.peer_room) |pr| if (pr.bytes < room) {
+         room = pr.bytes;
+@@ -575,3 +579,15 @@ test {
      _ = @import("copy_drafts_cuda_test.zig");
      _ = cuda_families;
  }

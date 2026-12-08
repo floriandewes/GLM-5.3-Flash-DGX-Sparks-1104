@@ -325,3 +325,8 @@ export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
 export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
 export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
 
+
+# Boot with both ranks parked. A completion loads this model (TF_PARK_AUTO). The page plan
+# keeps TF_PARK_WEIGHT_GIB free for the weights, about 82 GiB a rank. The park token stays empty here.
+export TF_PARK_BOOT="${TF_PARK_BOOT:-1}"
+export TF_PARK_WEIGHT_GIB="${TF_PARK_WEIGHT_GIB:-82}"

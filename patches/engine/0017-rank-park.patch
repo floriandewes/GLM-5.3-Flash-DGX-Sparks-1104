@@ -327,6 +327,22 @@ index b72b915c1..5afd2c84f 100644
              .idle => cuda.tp_watch.sleep(e.io),
              .end => return cuda.tp_watch.ended(), // rank 0 ends on purpose: its line closing from here is expected
          }
+diff --git a/zig/src/families/glm/cuda_lane_costs.zig b/zig/src/families/glm/cuda_lane_costs.zig
+index 3e798ed90..f9024d499 100644
+--- a/zig/src/families/glm/cuda_lane_costs.zig
++++ b/zig/src/families/glm/cuda_lane_costs.zig
+@@ -59,6 +59,11 @@ pub fn tableFor(k: Kept, block: bool) ?Table {
+ /// Rank 0 chooses expert forms; prices are null for DFlash2, no drafts, or too little scratch context.
+ pub fn price(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, x: follow.Leader) !?Table {
+     const e = x.e;
++    // A parked boot has no tensors. Timing here prefills through undefined weights (0xAA) and both ranks die.
++    if (!e.heavy) {
++        std.log.info("rank park: window timing waits until the weights load", .{});
++        return null;
++    }
+     const pin = try pinnedForm();
+     if (!e.mtp or e.capacity < prefix + 2 * fw.window_rows + 2) return untimed(x, pin);
+     var name: [256]u8 = undefined;
 diff --git a/zig/src/families/glm/cuda_lanes.zig b/zig/src/families/glm/cuda_lanes.zig
 index a8cf27244..185f8db0f 100644
 --- a/zig/src/families/glm/cuda_lanes.zig

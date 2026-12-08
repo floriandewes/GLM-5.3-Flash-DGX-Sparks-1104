@@ -602,6 +602,9 @@ else
     GLM_STOP_LOCK_HELD=1 "$REPO_ROOT/stop.sh"
   fi
   check_gpu
+  # shellcheck source=scripts/park-peers.sh
+  source ./scripts/park-peers.sh
+  park_peers
   check_memory
   check_disk
   python3 - "$HOST" "$PORT" "$NCCL_PORT" <<'PY' || fail E_PORT "Port $PORT or $NCCL_PORT-$((NCCL_PORT + 1)) is in use (another server?). Stop its owner or change PORT / NCCL_PORT."

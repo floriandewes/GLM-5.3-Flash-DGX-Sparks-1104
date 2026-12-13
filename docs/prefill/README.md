@@ -51,7 +51,7 @@ no failures.
 cache from 3.1 GiB to 0.4, which trades multi-turn resume for cold prefill: a 23.5K follow-up that used to resume
 instantly would re-prefill in ~14 s. At 10 the cache returns to 2.5 GiB with prefill and replies unchanged, which is
 why `scripts/local.sh` sets 10. That is ~2 GiB less cushion than the engine's own unified default (~11.9) on a Spark
-that also runs a desktop and other containers; `MEMGUARD` (floor 1.5 GiB) is the backstop, and 11 is the middle option.
+that also runs a desktop and other containers; `MEMGUARD` (floor 1 GiB) is the backstop, and 11 is the middle option.
 
 ### What is still unproven
 
@@ -135,7 +135,7 @@ Because of the step, 10 -> 8 buys the pool nothing and the 2 GiB goes to the pro
 third window but spends the cache entirely ("the KV pages took it"). Keeping a 2.5 GiB cache *and* a third window
 would need about 25 GiB of room, i.e. a reserve near 1 on rank 0, so **pool and cache are mutually exclusive at the
 next step**. With vision and a prompt cache both required, reserve 8 is the best point. All three settings were stable;
-6.3 GiB is still well above MEMGUARD's 1.5 GiB floor.
+6.3 GiB is still well above MEMGUARD's 1 GiB floor.
 
 **Rank 0 binds, and the pair is unbalanced.** spark3 (rank 0: vision tower, HTTP server, the larger weight share, plus
 a desktop and other containers) sits ~0.4 GiB above its reserve while spark4 holds ~5 GiB spare, and the engine admits

@@ -161,7 +161,7 @@ prompt's first token comes about 47% later than at `1`. Replies are byte-identic
 - **KV sharding: `KV_SHARD=1`** (patch 0114, off by default; TP=2 only). Each stream's latent rows live on one Spark, doubling
   the pool (8,196 pages, 4.2M tokens) for 1-4% decode; greedy replies identical. Pair it with
   `CACHE_FIRST=1 PROMPT_CACHE_GIB=6` (4.1 GiB cache, 6,147 pages). Toggling it starts an empty `LEARN_GIB` store.
-- `HOST_CACHE_GIB=0` on GB10. The memory guard stops the pair when a Spark stays under 1.5 GiB available
+- `HOST_CACHE_GIB=0` on GB10. The memory guard stops the pair when a Spark stays under 1 GiB available
   (`logs/current/memguard.log`). To free memory: lower `PARALLEL`, `DENSE`/`HEAD` bits or `VISION=0`; raise
   `MEMORY_RESERVE_GIB` on out-of-memory errors.
 
@@ -228,7 +228,7 @@ default 6.5.
 | `SM`, `ZIG_CPU` | `121`, `native` | GB10's target; `baseline` builds an image that runs elsewhere |
 | `TF_REPO`, `TF_REF`, `ZIG_VERSION`, `ZIG_SHA256`, `NCCL_WHEEL` | pinned | All hashed into the image tag |
 | `IMAGE`, `IMAGE_REPO`, `DOCKER_BUILD_FLAGS`, `CONTAINER_NAME` | `tensorfold-glm53-spark:<hash>`, `glm53-spark` | |
-| `MEMGUARD`, `MEMGUARD_FLOOR_GIB`, `MEMGUARD_HOLD_S`, `MEMGUARD_INTERVAL_S`, `MIN_AVAIL_GIB` | `1`, `2.5`, `4`, `2`, `100` | See [Memory](#memory-on-a-128-gb-unified-spark) |
+| `MEMGUARD`, `MEMGUARD_FLOOR_GIB`, `MEMGUARD_HOLD_S`, `MEMGUARD_INTERVAL_S`, `MIN_AVAIL_GIB` | `1`, `1`, `4`, `2`, `100` | See [Memory](#memory-on-a-128-gb-unified-spark) |
 | `DATA_DIR`, `CACHE_DIR`, `LOG_DIR`, `LOG_KEEP` | `~/.cache/aevonix-glm53`, `DATA_DIR/zig-home`, `logs`, `10` | Downloads, the ranks' `HOME`, run logs |
 | `WAIT_TIMEOUT`, `SMOKE_TIMEOUT`, `STOP_TIMEOUT` | `2400`, `2700`, `45` | Seconds. The smoke stays up through the first parked weight load |
 | `DRY_RUN` | `0` | `1` prints the plan and changes nothing |
@@ -411,7 +411,7 @@ The pool is shared: any stream takes up to one 1M window, and the eight streams'
 The lower reserve buys the prompt cache, not KV: FP8 at the earlier 9.5 had the same 6,147 pages and no prompt cache
 (the pages left 0.08 GiB), at 8 a 2.4 GiB one; EXL3 at 12 had the same 16,392 pages and a 3.6 GiB cache. The least
 available Spark (one also running other tools) is the one to watch; the memory guard stops all four ranks when any
-Spark stays under 1.5 GiB for 4 s. A value in `local.sh` or the environment overrides these defaults.
+Spark stays under 1 GiB for 4 s. A value in `local.sh` or the environment overrides these defaults.
 
 ### Performance at four Sparks
 

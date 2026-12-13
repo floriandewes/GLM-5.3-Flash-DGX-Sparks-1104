@@ -302,7 +302,7 @@ SERVE_EXTRA_ARGS="${SERVE_EXTRA_ARGS:-}"         # more tensorfold-native serve 
 # (the containers stay up) and stops the server only if memory is still under the floor after the shed (the
 # same way ./stop.sh does) and says which Spark and when in the run's log. 0 turns it off.
 MEMGUARD="${MEMGUARD:-1}"
-MEMGUARD_FLOOR_GIB="${MEMGUARD_FLOOR_GIB:-2.5}"
+MEMGUARD_FLOOR_GIB="${MEMGUARD_FLOOR_GIB:-1.5}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_INTERVAL_S="${MEMGUARD_INTERVAL_S:-2}"
 

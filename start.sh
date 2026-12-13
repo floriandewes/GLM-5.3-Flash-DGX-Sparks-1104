@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One command: check both Sparks, build the engine image and send it to the worker, check the weights, start one rank
-# on each Spark, wait for the API and smoke-test it.
+# on each Spark and wait for the API. SMOKE=1 also sends one completion, which loads the weights;
+# the default leaves the model parked.
 # Usage: ./start.sh [restart]
 # Configuration: scripts/config.sh defaults < .env < scripts/local.sh < exported environment.
 # DRY_RUN=1 ./start.sh prints the full plan, including the link it finds, and changes nothing.
@@ -9,6 +10,10 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/prepare.sh
 source ./scripts/prepare.sh
 log "park token: $TF_PARK_TOKEN"
+# SMOKE=1 sends one chat completion after the API answers. That request loads the weights.
+# The default is off, so ./start.sh leaves the model parked.
+SMOKE="${SMOKE:-0}"
+[[ "$SMOKE" == 0 || "$SMOKE" == 1 ]] || fail E_CONFIG "SMOKE must be 0 or 1, not $SMOKE."
 # shellcheck source=scripts/banner.sh
 source ./scripts/banner.sh
 case "${1:-}" in
@@ -536,8 +541,12 @@ finish_start() {
     fi
     [[ -z "${TENSORFOLD_API_KEY:-}" ]] || log '  (requests below carry Authorization: Bearer from TENSORFOLD_API_KEY; not shown)'
     plan curl --fail --silent --max-time 10 "$URL/v1/models"
-    plan curl --fail --silent --show-error --max-time "$SMOKE_TIMEOUT" "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$SMOKE_JSON"
-    log 'Would check that /v1/models lists the served name and the reply has nonempty content, then print:'
+    if [[ "$SMOKE" == 1 ]]; then
+      plan curl --fail --silent --show-error --max-time "$SMOKE_TIMEOUT" "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$SMOKE_JSON"
+      log 'Would check that /v1/models lists the served name and the reply has nonempty content, then print:'
+    else
+      log 'Would check that /v1/models lists the served name. SMOKE=0, so no completion is sent and the weights stay parked. Then print:'
+    fi
     live_message
     return 0
   fi
@@ -546,6 +555,7 @@ finish_start() {
     || fail E_API "GET /v1/models failed (an API key mismatch?). Inspect $LOG_DIR/current/rank0.log."
   python3 -c 'import json,sys; ids=[m.get("id") for m in json.load(open(sys.argv[1])).get("data", [])]; sys.exit(0 if sys.argv[2] in ids else 1)' \
     "$RUN_LOG_DIR/models.json" "$SERVED_NAME" || fail E_API "/v1/models does not list $SERVED_NAME (see $RUN_LOG_DIR/models.json)."
+  if [[ "$SMOKE" == 1 ]]; then
   api_curl --fail --silent --show-error --max-time "$SMOKE_TIMEOUT" "$URL/v1/chat/completions" \
     -H 'Content-Type: application/json' -d "$SMOKE_JSON" > "$RUN_LOG_DIR/smoke.json" \
     || fail E_SMOKE "The smoke request failed. Inspect $LOG_DIR/current/rank0.log and retry."
@@ -561,6 +571,9 @@ text = content.strip()
 if len(text) >= 8 and len(set(text)) <= 2: sys.exit("one character repeated")
 print("Smoke test passed: " + text[:120])
 PY
+  else
+    log "SMOKE=0: no completion, so the weights stay on disk."
+  fi
   printf '\n'
   grep -h -m1 -E 'CUDA sm_[0-9]+ device' "$RUN_LOG_DIR/rank0.log" 2>/dev/null || true
   grep -h -m1 -E '^.*serving .* at http' "$RUN_LOG_DIR/rank0.log" 2>/dev/null || true
@@ -639,7 +652,11 @@ step 5 "Start rank 1 on $(worker_host), then rank 0 here"
 ATTEMPT=1
 launch "$CTX"
 
-step 6 'Wait for the API and run a greedy smoke test'
+if [[ "$SMOKE" == 1 ]]; then
+  step 6 'Wait for the API and run a greedy smoke test'
+else
+  step 6 'Wait for the API (parked; no smoke completion)'
+fi
 if [[ "$DRY_RUN" != 1 ]] && ! wait_ready; then
   # Up to CONTEXT_RETRIES more starts, each at the window the last refusal allows (the estimate tightens every time).
   while :; do

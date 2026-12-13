@@ -295,6 +295,31 @@ collect_logs() {
   wssh docker logs "$CONTAINER_NAME" > "$RUN_LOG_DIR/rank1.log" 2>&1 || true
 }
 
+
+# Shed both ranks through the park API and leave the processes up. Prints the HTTP status.
+memguard_park() {
+  local token="${TF_PARK_TOKEN:-}" auth=() nodes="" body code="" attempt part
+  [[ -z "$token" ]] || auth=(-H "Authorization: Bearer $token")
+  local parts=()
+  IFS=',' read -ra parts <<< "${TF_PARK_NODES:-spark-sgta,spark-s0}"
+  for part in "${parts[@]}"; do
+    part="${part//[[:space:]]/}"
+    [[ -n "$part" ]] || continue
+    [[ -z "$nodes" ]] || nodes+=","
+    nodes+="\"$part\""
+  done
+  body="{\"nodes\":[${nodes}],\"holder\":\"memguard\"}"
+  for attempt in 1 2 3 4 5; do
+    code=$(curl -sS -m 180 -o /dev/null -w "%{http_code}" -X POST "${auth[@]}" \
+      -H "Content-Type: application/json" -d "$body" \
+      "http://127.0.0.1:${PORT}/admin/park" || true)
+    [[ "$code" == 200 ]] && { printf "%s" "$code"; return 0; }
+    [[ "$code" == 503 || "$code" == 409 ]] || break
+    sleep 3
+  done
+  printf "%s" "${code:-000}"
+}
+
 # --- the memory guard ------------------------------------------------------------------------------------------------
 # A Spark's weights, KV pool, prompt cache and everything else it runs share one pool, and a box driven into reclaim
 # can stop answering long before the OOM killer picks a victim. The guard samples both Sparks and stops the server
@@ -302,8 +327,8 @@ collect_logs() {
 start_memguard() {
   [[ "$MEMGUARD" == 1 ]] || return 0
   if [[ "$DRY_RUN" == 1 ]]; then
-    log "Memory guard: sample MemAvailable (plus parked pages) on both Sparks every ${MEMGUARD_INTERVAL_S} s and run"
-    log "./stop.sh when one stays under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s."
+    log "Memory guard: sample MemAvailable (plus parked pages) on both Sparks every ${MEMGUARD_INTERVAL_S} s."
+    log "Under ${MEMGUARD_FLOOR_GIB} GiB for ${MEMGUARD_HOLD_S} s, park the weights and leave the containers up. ./stop.sh only if memory stays under the floor."
     return 0
   fi
   # The guard outlives start.sh, so it takes nothing of start.sh's: not the lock (fd 8), and not the caller's
@@ -329,8 +354,20 @@ start_memguard() {
       if (( under_here >= MEMGUARD_HOLD_S )) || (( under_there >= MEMGUARD_HOLD_S )); then
         who=$(hostname); low=$here
         (( under_there < MEMGUARD_HOLD_S )) || { who=$(worker_host); low=$there; }
-        printf '%s [memguard] %s: %s GiB available, under the %s GiB floor for %s s; stopping the server\n' \
+        printf '%s [memguard] %s: %s GiB available, under the %s GiB floor for %s s; parking the weights\n' \
           "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$who" "$low" "$MEMGUARD_FLOOR_GIB" "$MEMGUARD_HOLD_S"
+        code=$(memguard_park)
+        sleep 5
+        here=$(mem_avail_gb | awk '{print $1}')
+        there=$(worker_avail_gib || true)
+        if [[ -n "$here" ]] && at_least "$here" "$MEMGUARD_FLOOR_GIB" && { [[ -z "$there" ]] || at_least "$there" "$MEMGUARD_FLOOR_GIB"; }; then
+          printf '%s [memguard] parked (http %s); memory %s GiB here, %s GiB on the worker; containers stay up\n' \
+            "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "$here" "${there:-?}"
+          under_here=0; under_there=0
+          continue
+        fi
+        printf '%s [memguard] still under the floor after park (http %s: %s GiB here, %s GiB on the worker); stopping the server\n' \
+          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "${here:-?}" "${there:-?}"
         MEMGUARD=0 "$REPO_ROOT/stop.sh" 2>&1 || true
         exit 0
       fi

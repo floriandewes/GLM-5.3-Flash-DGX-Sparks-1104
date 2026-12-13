@@ -298,7 +298,8 @@ SERVE_EXTRA_ARGS="${SERVE_EXTRA_ARGS:-}"         # more tensorfold-native serve 
 # --- memory guard ----------------------------------------------------------------------------------------------------
 # A Spark's weights, KV, prompt cache and everything else it runs share one 128 GB pool, and a box driven into the
 # kernel's reclaim path can stop answering ssh long before the OOM killer picks a victim. MEMGUARD=1 samples
-# MemAvailable on both Sparks and, when one stays under MEMGUARD_FLOOR_GIB for MEMGUARD_HOLD_S, stops the server (the
+# MemAvailable on both Sparks and, when one stays under MEMGUARD_FLOOR_GIB for MEMGUARD_HOLD_S, parks the weights
+# (the containers stay up) and stops the server only if memory is still under the floor after the shed (the
 # same way ./stop.sh does) and says which Spark and when in the run's log. 0 turns it off.
 MEMGUARD="${MEMGUARD:-1}"
 MEMGUARD_FLOOR_GIB="${MEMGUARD_FLOOR_GIB:-2.5}"

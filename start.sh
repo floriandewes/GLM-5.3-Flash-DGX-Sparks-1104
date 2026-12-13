@@ -8,6 +8,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/prepare.sh
 source ./scripts/prepare.sh
+log "park token: $TF_PARK_TOKEN"
 # shellcheck source=scripts/banner.sh
 source ./scripts/banner.sh
 case "${1:-}" in

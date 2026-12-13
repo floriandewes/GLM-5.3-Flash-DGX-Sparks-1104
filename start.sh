@@ -9,7 +9,6 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/prepare.sh
 source ./scripts/prepare.sh
-log "park token: $TF_PARK_TOKEN"
 # SMOKE=1 sends one chat completion after the API answers. That request loads the weights.
 # The default is off, so ./start.sh leaves the model parked.
 SMOKE="${SMOKE:-0}"
@@ -22,6 +21,8 @@ case "${1:-}" in
   help|-h|--help) sed -n '2,7s/^# //p' "$0"; exit 0 ;;
   *) fail E_CONFIG 'Usage: ./start.sh [restart]. Set serving options in the environment or scripts/local.sh.' ;;
 esac
+show_park_token() { log "park token: $TF_PARK_TOKEN"; }
+trap show_park_token EXIT
 (( $# <= 1 )) || fail E_CONFIG 'Usage: ./start.sh [restart].'
 validate_config
 set_image
@@ -308,7 +309,8 @@ start_memguard() {
   # The guard outlives start.sh, so it takes nothing of start.sh's: not the lock (fd 8), and not the caller's
   # stdin, stdout or stderr. Holding them kept `ssh spark './start.sh'` from returning after LIVE (issue 7); its one
   # message goes to memguard.log in the run directory.
-  ( exec 8>&-                     # never hold start.sh's lock
+  ( trap - EXIT                   # this guard outlives start.sh and must not print its token
+    exec 8>&-                     # never hold start.sh's lock
     under_here=0; under_there=0; tick=0; there=''
     # The worker's figure is taken about every 10 s (it costs an ssh round trip); this Spark's at every tick.
     every=$(( 10 / MEMGUARD_INTERVAL_S )); (( every > 0 )) || every=1
@@ -434,13 +436,13 @@ stop_both() {
     || fail E_STOP 'The ranks would not stop (stop, then kill, both verified absent). Clean up by hand: docker ps on both Sparks.'
 }
 
-stop_follower() { kill "${log_follower:-}" 2>/dev/null || true; wait "${log_follower:-}" 2>/dev/null || true; trap - EXIT; }
+stop_follower() { kill "${log_follower:-}" 2>/dev/null || true; wait "${log_follower:-}" 2>/dev/null || true; trap show_park_token EXIT; }
 # 0 once /health answers (rank 0 listens only after every rank loaded and agreed); 1 when a container stopped.
 wait_ready() {
   local started=$SECONDS heartbeat=$SECONDS
   docker logs --follow --tail 5 "$CONTAINER_NAME" 8>&- & # closes fd 8: a follower left behind must not hold start.lock
   log_follower=$!
-  trap stop_follower EXIT
+  trap 'stop_follower; show_park_token' EXIT
   until curl --fail --silent --max-time 5 "$URL/health" >/dev/null 2>&1; do
     if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != true ]]; then
       stop_follower; return 1

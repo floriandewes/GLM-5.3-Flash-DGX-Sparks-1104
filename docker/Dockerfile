@@ -186,12 +186,13 @@ RUN mkdir -p /opt/nccl \
     fi
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Runtime: the CUDA runtime image already carries everything the server dlopens besides the driver:
-# libcublasLt.so.13 / libcublas.so.13 (cuBLAS 13.6) and libnccl.so.2. libcuda.so.1 and libnvidia-ml.so.1 come from the
-# host driver through the NVIDIA container runtime (--gpus). The native engine uses no cuDNN.
-# rdma-core adds libibverbs plus the mlx5 provider, which the engine's RoCE all-gather dlopens; without them (or
-# without --device /dev/infiniband) every gather simply stays on NCCL.
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-${UBUNTU} AS runtime
+# Runtime: the CUDA base image (cudart and the forward-compat driver), plus only the libraries the
+# server dlopens: libcublasLt.so.13, libcublas.so.13 and libnccl.so.2. The runtime metapackage also
+# shipped cuFFT, cuSPARSE, cuSOLVER, cuRAND, NPP, nvrtc and the Orin compat tree; the binary does not
+# open those. libcuda.so.1 comes from the host driver. No cuDNN. rdma-core is libibverbs and the mlx5
+# provider for the RoCE all-gather; without it every gather stays on NCCL.
+# The build stage still compiles the extra tools when TOOLS=1. This stage copies only the server.
+FROM nvidia/cuda:${CUDA_VERSION}-base-${UBUNTU} AS runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 ARG PREFIX=/opt/tensorfold
@@ -202,10 +203,15 @@ ARG ZIG_VERSION=0.17.0
 ARG PATCHES_HASH=dev
 ARG NCCL_MIN=2.30.0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers rdma-core \
+ && apt-get install -y --no-install-recommends \
+      libcublas-13-3 \
+      libnccl2=2.30.7-1+cuda13.3 \
+      libibverbs1 ibverbs-providers rdma-core \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=nccl /opt/nccl/ /opt/nccl/
-COPY --from=build ${PREFIX}/ ${PREFIX}/
+COPY --from=build ${PREFIX}/native/ ${PREFIX}/native/
+COPY --from=build ${PREFIX}/LICENSES/ ${PREFIX}/LICENSES/
+COPY --from=build ${PREFIX}/BUILD-INFO ${PREFIX}/BUILD-INFO
 COPY --from=video /video/ ${PREFIX}/
 # A wheel's libnccl replaces the base image's; then check that whatever is installed meets the engine's minimum.
 RUN shopt -s nullglob \

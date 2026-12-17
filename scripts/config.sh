@@ -309,8 +309,8 @@ MEMGUARD_INTERVAL_S="${MEMGUARD_INTERVAL_S:-2}"
 # --- checks and timeouts -----------------------------------------------------------------------------------------------
 DRY_RUN="${DRY_RUN:-0}"                          # 1: print the plan; no Docker, ssh, GPU, download or file change
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-2400}"             # seconds for the API to come up (digest, load, graphs)
-# A parked boot listens before the weights load. The smoke completion is that load,
-# about twenty minutes the first time, and the curl has to stay up until the reply.
+# Boot loads the weights. The smoke completion is a short chat after that load,
+# and the curl stays up through a cold start.
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-2700}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-45}"               # docker stop grace: rank 0 drains for TF_DRAIN_S (20 s) first
 # Memory a Spark must have available before a start, counted as the engine counts it (MemAvailable plus the parked
@@ -334,7 +334,8 @@ export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
 export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
 
 
-# Boot with both ranks parked. A completion loads this model (TF_PARK_AUTO). The page plan
-# keeps TF_PARK_WEIGHT_GIB free for the weights, about 82 GiB a rank. The park token stays empty here.
-export TF_PARK_BOOT="${TF_PARK_BOOT:-1}"
+# Boot loads both ranks. POST /admin/park sheds them and leaves the process up.
+# TF_PARK_WEIGHT_GIB is the room a later reload needs, about 82 GiB a rank.
+# The park token stays empty here.
+export TF_PARK_BOOT="${TF_PARK_BOOT:-0}"
 export TF_PARK_WEIGHT_GIB="${TF_PARK_WEIGHT_GIB:-82}"

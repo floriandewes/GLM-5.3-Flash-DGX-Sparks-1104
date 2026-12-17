@@ -29,7 +29,7 @@ Ranks are spark-sgta (rank 0) and spark-s0 (rank 1). `TF_PARK_RANK_NODES` defaul
 
 ## Boot parked
 
-`TF_PARK_BOOT` defaults to `1`. `TF_PARK_WEIGHT_GIB` defaults to `82`. `TF_PARK_AUTO` defaults to `1`. `TF_PARK_HOLDER` defaults to `glm`. `TF_PARK_TOKEN` defaults to empty in `scripts/config.sh`. `TF_PARK_PEERS` defaults to empty there; a running pair sets peers in `local.sh`.
+`TF_PARK_BOOT` defaults to `0`. Weights load at boot. `POST /admin/park` sheds the named ranks and leaves the process up. `TF_PARK_WEIGHT_GIB` defaults to `82`. `TF_PARK_AUTO` defaults to `1`. `TF_PARK_HOLDER` defaults to `glm`. `TF_PARK_TOKEN` defaults to empty in `scripts/config.sh`. `TF_PARK_PEERS` defaults to empty there; a running pair sets peers in `local.sh`.
 
 `boot` returns false unless `TF_PARK_BOOT` is exactly `1`. When it is, the rank builds an empty weight shell, sets `e.shell` and clears `e.heavy`, and logs `rank park: rank N booted parked; weights stay on disk until a completion`. Weights stay on disk. `restore` is the load: if the engine is still a shell it drops that shell and loads the checkpoint. `shed` frees the weights, drops kept prompt states, and leaves the process up. The log line is `rank park: rank N shed its weights`.
 

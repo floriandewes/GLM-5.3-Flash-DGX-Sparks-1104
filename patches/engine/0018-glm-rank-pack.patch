@@ -1,0 +1,2134 @@
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index 59f4650..cab6c07 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -13,7 +13,6 @@ const heat = @import("heat");
+ const modelopt = @import("core").modelopt;
+ const exl3 = @import("cuda_exl3.zig");
+ const images_mod = @import("cuda_images.zig");
+-const tile = @import("cuda_tile.zig");
+ const mm_mod = @import("cuda_mm.zig");
+ const dflash = @import("dflash.zig");
+ const prof_mod = @import("cuda_prof.zig");
+@@ -184,21 +183,27 @@ pub const Engine = struct {
+         if (try @import("cuda_rank_park.zig").boot(e)) return e;
+         const has_packs = o.settings.dense_bits != 16 or o.settings.head_bits != 16;
+         if (has_packs and !o.settings.tiled) return error.PackedNeedsGlmMm;
+-        const Tile = struct {
+-            gpa: std.mem.Allocator,
+-            mk: *const mm_mod.Kernels,
+-            s: cuda.Stream,
+-            d: *const cuda.Driver,
+-            enabled: bool,
+-            dense: u8,
+-            head: u8,
+-            packs: *mm_mod.Packed,
+-            fn apply(t: @This(), w: *weights.Weights) !void {
+-                if (t.enabled) t.packs.* = try tile.tileLinears(t.gpa, w, t.mk, t.s, t.d, t.dense, t.head);
+-            }
+-        };
+-        const tiler: Tile = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
+-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp), tiler, Tile.apply);
++        e.w = try @import("cuda_rank_pack.zig").loadOrBuild(
++            gpa,
++            io,
++            d,
++            stream,
++            e.m.tools(),
++            &e.m.mm,
++            checkpoint,
++            checkpoint_digest,
++            c,
++            share,
++            layers,
++            rank,
++            world,
++            o.mtp,
++            o.settings.tiled,
++            o.settings.dense_bits,
++            o.settings.head_bits,
++            o.settings.kda_pad,
++            &e.packs,
++        );
+         errdefer e.w.deinit();
+         errdefer {
+             gpa.free(e.packs.ptrs);
+diff --git a/zig/src/families/glm/cuda_l2pf.zig b/zig/src/families/glm/cuda_l2pf.zig
+index 9cdfda0..d9004bc 100644
+--- a/zig/src/families/glm/cuda_l2pf.zig
++++ b/zig/src/families/glm/cuda_l2pf.zig
+@@ -132,6 +132,11 @@ pub fn take(sizes: []const u64, budget: u64, out: []u64) void {
+ 
+ /// Every site's rows of (address, bytes) from `bufs`, the weights' allocations; false when a source starts none.
+ pub fn table(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []const weights.Layer, budget: u64, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
++    return tableWithNamed(gpa, bufs, &.{}, layers, budget, rows, spans);
++}
++
++/// Like `table`, falling back to `named` when weights live inside packed GPU slabs (`.tfrank`).
++pub fn tableWithNamed(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, named: []const weights.Named, layers: []const weights.Layer, budget: u64, rows: *std.ArrayList([2]i64), spans: []Span) !bool {
+     std.debug.assert(spans.len == layers.len * 3);
+     for (layers, 0..) |_, j| for ([_]Site{ .n, .f, .o }) |site| {
+         const sp = &spans[j * 3 + @backingInt(site)];
+@@ -139,9 +144,9 @@ pub fn table(gpa: std.mem.Allocator, bufs: []const cuda.DeviceBuffer, layers: []
+         if (site == .n and j + 1 == layers.len) continue; // the last layer's next is the head
+         const src = sources(layers[if (site == .n) j + 1 else j], site);
+         var sizes: [max_sources]u64 = undefined;
+-        for (src.ptrs[0..src.len], sizes[0..src.len]) |p, *n| n.* = for (bufs) |b| {
+-            if (b.ptr == p) break b.len;
+-        } else {
++        for (src.ptrs[0..src.len], sizes[0..src.len]) |p, *n| n.* = blk: {
++            for (bufs) |b| if (b.ptr == p) break :blk b.len;
++            for (named) |nm| if (nm.ptr == p) break :blk nm.len;
+             std.log.warn("TF_GLM_L2PF: layer {d}'s site {t} reads 0x{x}, which starts no weight buffer; prefetch off", .{ j, site, p });
+             return false;
+         };
+@@ -178,7 +183,7 @@ pub const L2pf = struct {
+         errdefer gpa.free(spans);
+         var host: std.ArrayList([2]i64) = .empty;
+         defer host.deinit(gpa);
+-        if (!try table(gpa, w.buffers.items, w.layers, @as(u64, o.mb) << 20, &host, spans)) {
++        if (!try tableWithNamed(gpa, w.buffers.items, w.named.items, w.layers, @as(u64, o.mb) << 20, &host, spans)) {
+             gpa.free(spans);
+             return null;
+         }
+diff --git a/zig/src/families/glm/cuda_rank_pack.zig b/zig/src/families/glm/cuda_rank_pack.zig
+new file mode 100644
+index 0000000..ebc6a80
+--- /dev/null
++++ b/zig/src/families/glm/cuda_rank_pack.zig
+@@ -0,0 +1,1207 @@
++//! Pre-sharded GPU slab snapshot & parallel O_DIRECT loader for GLM-5.3-Flash (`.tfrank`).
++//!
++//! When `TF_GLM_RANK_PACK` is set to a directory (e.g. `/rankpack`):
++//!   - On hit (`rank<r>of<w>.tfrank` exists and matches `config_hash`):
++//!     Allocates one contiguous `DeviceBuffer` per ~2 GiB slab, streams 16 MiB O_DIRECT chunks
++//!     across N reader threads into a bounded 128 MiB pinned host ring, overlaps reads with
++//!     async `cuMemcpyHtoDAsync` uploads, reconstructs `weights.Weights` + sorted `mm_mod.Packed`,
++//!     and relocates GPU pointer tables (`exl3.Experts.{gt, ut, dt}`).
++//!   - On miss (file missing, hash mismatch, or corrupt):
++//!     Falls back to normal `weights.load` + `tileLinears`, then (unless `TF_GLM_RANK_PACK_WRITE=0`)
++//!     streams the post-tile GPU buffers to `<dir>/rank<r>of<w>.tfrank.tmp.<pid>` using a single
++//!     16 MiB pinned host buffer (flushing & evicting OS page cache every 256 MiB) and atomically
++//!     renames it into place.
++const std = @import("std");
++const cuda = @import("cuda");
++const cfg = @import("config.zig");
++const shard = @import("cuda_shard.zig");
++const weights = @import("cuda_weights.zig");
++const kda_block = @import("cuda_kda_block.zig");
++const dsa_block = @import("cuda_dsa_block.zig");
++const mlp = @import("cuda_mlp.zig");
++const moe = @import("cuda_moe.zig");
++const exl3 = @import("cuda_exl3.zig");
++const q4 = @import("cuda_q4.zig");
++const projection = @import("cuda_proj.zig");
++const glue = @import("cuda_glue.zig");
++const tile = @import("cuda_tile.zig");
++const mm_mod = @import("cuda_mm.zig");
++const load_owner = @import("cuda_load_owner.zig");
++const fmt = @import("rank_pack_format.zig");
++
++const Allocator = std.mem.Allocator;
++const Io = std.Io;
++
++const ring_cap: usize = 8;
++const flush_interval_bytes: u64 = 256 << 20; // flush + fadvise(DONTNEED) every 256 MiB while saving
++
++fn envStr(name: [:0]const u8) ?[]const u8 {
++    const raw = std.c.getenv(name.ptr) orelse return null;
++    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    return if (trimmed.len == 0) null else trimmed;
++}
++
++fn envThreads() u32 {
++    const raw = envStr("TF_GLM_RANK_PACK_THREADS") orelse return 8;
++    const n = std.fmt.parseInt(u32, raw, 10) catch return 8;
++    return std.math.clamp(n, 1, 32);
++}
++
++fn envVerify() bool {
++    const raw = envStr("TF_GLM_RANK_PACK_VERIFY") orelse return false;
++    return std.mem.eql(u8, raw, "1");
++}
++
++fn envWrite() bool {
++    const raw = envStr("TF_GLM_RANK_PACK_WRITE") orelse return true;
++    return !std.mem.eql(u8, raw, "0");
++}
++
++/// Loads post-tile weights + `packs_out` from `.tfrank` if `TF_GLM_RANK_PACK` is set and valid;
++/// otherwise loads from safetensors, tiles/quantizes linears, and saves `.tfrank` for future starts.
++pub fn loadOrBuild(
++    gpa: Allocator,
++    io: Io,
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    tools: weights.Tools,
++    mk: *const mm_mod.Kernels,
++    checkpoint: []const u8,
++    checkpoint_digest: [32]u8,
++    c: cfg.Config,
++    share: shard.Share,
++    layers: []const u32,
++    rank: usize,
++    world: usize,
++    mtp: bool,
++    tiled: bool,
++    dense_bits: u8,
++    head_bits: u8,
++    kda_pad: bool,
++    packs_out: *mm_mod.Packed,
++) !weights.Weights {
++    const key: fmt.Key = .{
++        .rank = @intCast(rank),
++        .world = @intCast(world),
++        .checkpoint_digest = checkpoint_digest,
++        .layers_len = @intCast(layers.len),
++        .mtp = mtp,
++        .tiled = tiled,
++        .dense_bits = dense_bits,
++        .head_bits = head_bits,
++        .kda_pad = kda_pad,
++        .exl3 = c.exl3,
++    };
++
++    const raw_dir = envStr("TF_GLM_RANK_PACK");
++    var rp_path: ?[]u8 = null;
++    defer if (rp_path) |p| gpa.free(p);
++
++    if (raw_dir) |dir| {
++        rp_path = try fmt.resolvePath(gpa, dir, rank, world);
++        if (tryLoad(gpa, io, d, stream, rp_path.?, key, c, share, packs_out)) |loaded| {
++            return loaded;
++        } else |err| switch (err) {
++            error.FileNotFound => std.log.info("glm rank-pack: {s} not found; loading from safetensors and building pack", .{rp_path.?}),
++            error.RankPackMismatch => std.log.info("glm rank-pack: {s} config/checkpoint hash mismatch; rebuilding from safetensors", .{rp_path.?}),
++            error.InvalidMagic, error.UnsupportedVersion, error.TruncatedRankPack, error.CorruptRankPack, error.ChecksumMismatch => std.log.warn("glm rank-pack: {s} unusable ({t}); rebuilding from safetensors", .{ rp_path.?, err }),
++            else => return err,
++        }
++    }
++
++    const Tile = struct {
++        gpa: Allocator,
++        mk: *const mm_mod.Kernels,
++        s: cuda.Stream,
++        d: *const cuda.Driver,
++        enabled: bool,
++        dense: u8,
++        head: u8,
++        packs: *mm_mod.Packed,
++        fn apply(t: @This(), w: *weights.Weights) !void {
++            if (t.enabled) t.packs.* = try tile.tileLinears(t.gpa, w, t.mk, t.s, t.d, t.dense, t.head);
++        }
++    };
++    const tiler: Tile = .{
++        .gpa = gpa,
++        .mk = mk,
++        .s = stream,
++        .d = d,
++        .enabled = tiled,
++        .dense = dense_bits,
++        .head = head_bits,
++        .packs = packs_out,
++    };
++    var w = try load_owner.finish(try weights.load(gpa, io, d, stream, tools, checkpoint, c, share, layers, mtp), tiler, Tile.apply);
++    errdefer w.deinit();
++
++    if (rp_path) |p| {
++        if (envWrite()) {
++            save(gpa, io, d, stream, p, key, &w, packs_out.*) catch |err| {
++                std.log.warn("glm rank-pack: failed to write {s} ({t}); continuing with loaded weights", .{ p, err });
++            };
++        }
++    }
++    return w;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Metadata serialization & deserialization for GLM weights.Weights + mm_mod.Packed + pointer-table relocations
++// ---------------------------------------------------------------------------------------------------------------------
++
++fn writeNorm(wr: *fmt.Writer, plan: *const fmt.SlabPlan, n: glue.Norm) !void {
++    switch (n) {
++        .bf16 => |p| {
++            try wr.writeU8(0);
++            try wr.writeRef(try plan.locate(p));
++        },
++        .f32 => |p| {
++            try wr.writeU8(1);
++            try wr.writeRef(try plan.locate(p));
++        },
++    }
++}
++
++fn readNorm(rd: *fmt.Reader, slab_ptrs: []const u64) !glue.Norm {
++    const tag = try rd.readU8();
++    const ptr = try (try rd.readRef()).resolve(slab_ptrs);
++    return switch (tag) {
++        0 => .{ .bf16 = ptr },
++        1 => .{ .f32 = ptr },
++        else => error.CorruptRankPack,
++    };
++}
++
++fn writeQmmf(wr: *fmt.Writer, plan: *const fmt.SlabPlan, q: cuda.qmmf.Weight) !void {
++    try wr.writeU8(@intFromEnum(q.mode));
++    try wr.writeRef(try plan.locate(q.codes));
++    try wr.writeRef(try plan.locate(q.scales));
++    try wr.writeF32(q.scale);
++    try wr.writeU32(q.n);
++    try wr.writeU32(q.k);
++    try wr.writeU32(q.npad);
++    try wr.writeF32(q.act);
++    try wr.writeU32(q.sk);
++}
++
++fn readQmmf(rd: *fmt.Reader, slab_ptrs: []const u64) !cuda.qmmf.Weight {
++    const mode_raw = try rd.readU8();
++    if (mode_raw > 4) return error.CorruptRankPack;
++    return .{
++        .mode = @enumFromInt(mode_raw),
++        .codes = try (try rd.readRef()).resolve(slab_ptrs),
++        .scales = try (try rd.readRef()).resolve(slab_ptrs),
++        .scale = try rd.readF32(),
++        .n = try rd.readU32(),
++        .k = try rd.readU32(),
++        .npad = try rd.readU32(),
++        .act = try rd.readF32(),
++        .sk = try rd.readU32(),
++    };
++}
++
++fn writeProj(wr: *fmt.Writer, plan: *const fmt.SlabPlan, p: projection.Proj) !void {
++    switch (p) {
++        .bf16 => |w| {
++            try wr.writeU8(0);
++            try wr.writeRef(try plan.locate(w));
++        },
++        .fp8g => |q| {
++            try wr.writeU8(1);
++            try writeQmmf(wr, plan, q);
++        },
++        .mxfp8 => |q| {
++            try wr.writeU8(2);
++            try writeQmmf(wr, plan, q);
++        },
++    }
++}
++
++fn readProj(rd: *fmt.Reader, slab_ptrs: []const u64) !projection.Proj {
++    return switch (try rd.readU8()) {
++        0 => .{ .bf16 = try (try rd.readRef()).resolve(slab_ptrs) },
++        1 => .{ .fp8g = try readQmmf(rd, slab_ptrs) },
++        2 => .{ .mxfp8 = try readQmmf(rd, slab_ptrs) },
++        else => error.CorruptRankPack,
++    };
++}
++
++fn writeHc(wr: *fmt.Writer, plan: *const fmt.SlabPlan, hc: weights.Hc) !void {
++    try wr.writeRef(try plan.locate(hc.fn_w));
++    try wr.writeRef(try plan.locate(hc.base));
++    try wr.writeRef(try plan.locate(hc.scale));
++}
++
++fn readHc(rd: *fmt.Reader, slab_ptrs: []const u64) !weights.Hc {
++    return .{
++        .fn_w = try (try rd.readRef()).resolve(slab_ptrs),
++        .base = try (try rd.readRef()).resolve(slab_ptrs),
++        .scale = try (try rd.readRef()).resolve(slab_ptrs),
++    };
++}
++
++const RelocTable = struct {
++    table_ref: fmt.PtrRef,
++    entries: []fmt.PtrRef,
++};
++
++fn collectExl3Reloc(
++    gpa: Allocator,
++    d: *const cuda.Driver,
++    plan: *const fmt.SlabPlan,
++    table_gpu_ptr: u64,
++    count: usize,
++    relocs: *std.ArrayList(RelocTable),
++) !void {
++    if (table_gpu_ptr == 0 or count == 0) return;
++    const raw = try gpa.alloc(u64, count);
++    defer gpa.free(raw);
++    try d.check(d.api.cuMemcpyDtoH_v2(raw.ptr, table_gpu_ptr, count * @sizeOf(u64)), "cuMemcpyDtoH");
++    const entries = try gpa.alloc(fmt.PtrRef, count);
++    errdefer gpa.free(entries);
++    for (raw, entries) |gpu_ptr, *dst| {
++        dst.* = try plan.locate(gpu_ptr);
++    }
++    try relocs.append(gpa, .{
++        .table_ref = try plan.locate(table_gpu_ptr),
++        .entries = entries,
++    });
++}
++
++fn writeLayer(
++    gpa: Allocator,
++    d: *const cuda.Driver,
++    wr: *fmt.Writer,
++    plan: *const fmt.SlabPlan,
++    l: weights.Layer,
++    relocs: *std.ArrayList(RelocTable),
++) !void {
++    try wr.writeU32(l.index);
++    try writeHc(wr, plan, l.attn_hc);
++    try writeHc(wr, plan, l.ffn_hc);
++    try writeNorm(wr, plan, l.in_norm);
++    try writeNorm(wr, plan, l.post_norm);
++    switch (l.mixer) {
++        .kda => |k| {
++            try wr.writeU8(0);
++            switch (k.proj) {
++                .bf16 => |p| {
++                    try wr.writeU8(0);
++                    try wr.writeRef(try plan.locate(p));
++                },
++                .split => |sp| {
++                    try wr.writeU8(1);
++                    try writeQmmf(wr, plan, sp.qkv);
++                    try wr.writeRef(try plan.locate(sp.rest));
++                },
++            }
++            try wr.writeRef(try plan.locate(k.fb));
++            try wr.writeRef(try plan.locate(k.gb));
++            try writeProj(wr, plan, k.o);
++            try wr.writeRef(try plan.locate(k.conv_w));
++            try wr.writeRef(try plan.locate(k.a_log));
++            try wr.writeRef(try plan.locate(k.dt_bias));
++            try wr.writeRef(try plan.locate(k.norm_w));
++            try wr.writeF32(k.eps);
++            try wr.writeF32(k.lower);
++            try wr.writeU64(k.heads);
++            try wr.writeU64(k.dims);
++        },
++        .mla => |a| {
++            try wr.writeU8(1);
++            try writeProj(wr, plan, a.proj);
++            try wr.writeRef(try plan.locate(a.q_norm));
++            try wr.writeRef(try plan.locate(a.kv_norm));
++            try writeProj(wr, plan, a.q_b);
++            try wr.writeRef(try plan.locate(a.wk));
++            try wr.writeRef(try plan.locate(a.wv));
++            try writeProj(wr, plan, a.o);
++            try writeProj(wr, plan, a.index.kw);
++            try wr.writeRef(try plan.locate(a.index.gate));
++            try wr.writeRef(try plan.locate(a.index.ln_w));
++            try wr.writeRef(try plan.locate(a.index.ln_b));
++            try wr.writeRef(try plan.locate(a.index.ape));
++            try writeProj(wr, plan, a.index.qb);
++            try wr.writeU64(a.index.heads);
++            try wr.writeU64(a.index.d);
++            try wr.writeU64(a.heads);
++            try wr.writeU64(a.qk);
++            try wr.writeU64(a.dv);
++            try wr.writeU64(a.lw);
++            try wr.writeU64(a.q_lora);
++            try wr.writeU64(a.dims);
++            try wr.writeF32(a.eps);
++            try wr.writeU64(a.dense_limit);
++        },
++    }
++    switch (l.ffn) {
++        .dense => |m| {
++            try wr.writeU8(0);
++            switch (m.w) {
++                .nvfp4 => |x| {
++                    try wr.writeU8(0);
++                    try writeQmmf(wr, plan, x.gate);
++                    try writeQmmf(wr, plan, x.up);
++                    try writeQmmf(wr, plan, x.down);
++                },
++                .bf16 => |x| {
++                    try wr.writeU8(1);
++                    try wr.writeRef(try plan.locate(x.gu));
++                    try wr.writeRef(try plan.locate(x.down));
++                },
++                .mxfp8 => |x| {
++                    try wr.writeU8(2);
++                    try writeQmmf(wr, plan, x.gu);
++                    try writeQmmf(wr, plan, x.down);
++                },
++            }
++            try wr.writeU64(m.width);
++            try wr.writeU64(m.dims);
++            try wr.writeF32(m.limit);
++        },
++        .moe => |m| {
++            try wr.writeU8(1);
++            if (m.routed.exl3 != null) return error.UnsupportedRoutedExl3;
++            try wr.writeRef(try plan.locate(m.router));
++            try wr.writeRef(try plan.locate(m.bias));
++            try wr.writeU8(@intFromEnum(m.routed.format));
++            try wr.writeRef(try plan.locate(m.routed.up));
++            try wr.writeRef(try plan.locate(m.routed.down));
++            try wr.writeRef(try plan.locate(m.routed.up_scale));
++            try wr.writeRef(try plan.locate(m.routed.down_scale));
++            try wr.writeU64(m.routed.width);
++            try wr.writeU64(m.routed.dims);
++            try wr.writeU64(m.routed.experts);
++            try wr.writeF32(m.routed.limit);
++            try wr.writeBool(m.routed.after);
++            try wr.writeBool(m.routed.relu2);
++            try wr.writeBool(m.routed.swiglu);
++            try wr.writeI32(m.routed.shared);
++            try wr.writeRef(try plan.locate(m.routed.shared_up));
++            try wr.writeRef(try plan.locate(m.routed.shared_down));
++            if (m.exl3) |x| {
++                try wr.writeBool(true);
++                try wr.writeRef(try plan.locate(x.gt));
++                try wr.writeRef(try plan.locate(x.ut));
++                try wr.writeRef(try plan.locate(x.dt));
++                try wr.writeRef(try plan.locate(x.suh_g));
++                try wr.writeRef(try plan.locate(x.suh_u));
++                try wr.writeRef(try plan.locate(x.svh_g));
++                try wr.writeRef(try plan.locate(x.svh_u));
++                try wr.writeRef(try plan.locate(x.suh_d));
++                try wr.writeRef(try plan.locate(x.svh_d));
++                try wr.writeRef(try plan.locate(x.k2));
++                try wr.writeRef(try plan.locate(x.k2_up));
++                try wr.writeRef(try plan.locate(x.k2_down));
++                try wr.writeU32(x.uniform_gu);
++                try wr.writeU32(x.uniform_d);
++                try wr.writeBool(x.shx);
++                try collectExl3Reloc(gpa, d, plan, x.gt, m.count, relocs);
++                try collectExl3Reloc(gpa, d, plan, x.ut, m.count, relocs);
++                try collectExl3Reloc(gpa, d, plan, x.dt, m.count, relocs);
++            } else {
++                try wr.writeBool(false);
++            }
++            try wr.writeU64(m.count);
++            try writeProj(wr, plan, m.shared_gu);
++            try writeProj(wr, plan, m.shared_down);
++            try wr.writeU64(m.shared);
++            try wr.writeU64(m.top_k);
++            try wr.writeF32(m.scale);
++            try wr.writeBool(m.norm);
++        },
++    }
++}
++
++fn readLayer(rd: *fmt.Reader, slab_ptrs: []const u64) !weights.Layer {
++    const index = try rd.readU32();
++    const attn_hc = try readHc(rd, slab_ptrs);
++    const ffn_hc = try readHc(rd, slab_ptrs);
++    const in_norm = try readNorm(rd, slab_ptrs);
++    const post_norm = try readNorm(rd, slab_ptrs);
++    const mixer: weights.Mixer = switch (try rd.readU8()) {
++        0 => blk: {
++            const proj: kda_block.In = switch (try rd.readU8()) {
++                0 => .{ .bf16 = try (try rd.readRef()).resolve(slab_ptrs) },
++                1 => .{ .split = .{
++                    .qkv = try readQmmf(rd, slab_ptrs),
++                    .rest = try (try rd.readRef()).resolve(slab_ptrs),
++                } },
++                else => return error.CorruptRankPack,
++            };
++            break :blk .{ .kda = .{
++                .proj = proj,
++                .fb = try (try rd.readRef()).resolve(slab_ptrs),
++                .gb = try (try rd.readRef()).resolve(slab_ptrs),
++                .o = try readProj(rd, slab_ptrs),
++                .conv_w = try (try rd.readRef()).resolve(slab_ptrs),
++                .a_log = try (try rd.readRef()).resolve(slab_ptrs),
++                .dt_bias = try (try rd.readRef()).resolve(slab_ptrs),
++                .norm_w = try (try rd.readRef()).resolve(slab_ptrs),
++                .eps = try rd.readF32(),
++                .lower = try rd.readF32(),
++                .heads = @intCast(try rd.readU64()),
++                .dims = @intCast(try rd.readU64()),
++            } };
++        },
++        1 => blk: {
++            const proj = try readProj(rd, slab_ptrs);
++            const q_norm = try (try rd.readRef()).resolve(slab_ptrs);
++            const kv_norm = try (try rd.readRef()).resolve(slab_ptrs);
++            const q_b = try readProj(rd, slab_ptrs);
++            const wk = try (try rd.readRef()).resolve(slab_ptrs);
++            const wv = try (try rd.readRef()).resolve(slab_ptrs);
++            const o = try readProj(rd, slab_ptrs);
++            const ix_kw = try readProj(rd, slab_ptrs);
++            const ix_gate = try (try rd.readRef()).resolve(slab_ptrs);
++            const ix_ln_w = try (try rd.readRef()).resolve(slab_ptrs);
++            const ix_ln_b = try (try rd.readRef()).resolve(slab_ptrs);
++            const ix_ape = try (try rd.readRef()).resolve(slab_ptrs);
++            const ix_qb = try readProj(rd, slab_ptrs);
++            const ix_heads: usize = @intCast(try rd.readU64());
++            const ix_d: usize = @intCast(try rd.readU64());
++            break :blk .{ .mla = .{
++                .proj = proj,
++                .q_norm = q_norm,
++                .kv_norm = kv_norm,
++                .q_b = q_b,
++                .wk = wk,
++                .wv = wv,
++                .o = o,
++                .index = .{
++                    .kw = ix_kw,
++                    .gate = ix_gate,
++                    .ln_w = ix_ln_w,
++                    .ln_b = ix_ln_b,
++                    .ape = ix_ape,
++                    .qb = ix_qb,
++                    .heads = ix_heads,
++                    .d = ix_d,
++                },
++                .heads = @intCast(try rd.readU64()),
++                .qk = @intCast(try rd.readU64()),
++                .dv = @intCast(try rd.readU64()),
++                .lw = @intCast(try rd.readU64()),
++                .q_lora = @intCast(try rd.readU64()),
++                .dims = @intCast(try rd.readU64()),
++                .eps = try rd.readF32(),
++                .dense_limit = @intCast(try rd.readU64()),
++            } };
++        },
++        else => return error.CorruptRankPack,
++    };
++    const ffn: weights.Ffn = switch (try rd.readU8()) {
++        0 => blk: {
++            const mw: mlp.Weights = switch (try rd.readU8()) {
++                0 => .{ .nvfp4 = .{
++                    .gate = try readQmmf(rd, slab_ptrs),
++                    .up = try readQmmf(rd, slab_ptrs),
++                    .down = try readQmmf(rd, slab_ptrs),
++                } },
++                1 => .{ .bf16 = .{
++                    .gu = try (try rd.readRef()).resolve(slab_ptrs),
++                    .down = try (try rd.readRef()).resolve(slab_ptrs),
++                } },
++                2 => .{ .mxfp8 = .{
++                    .gu = try readQmmf(rd, slab_ptrs),
++                    .down = try readQmmf(rd, slab_ptrs),
++                } },
++                else => return error.CorruptRankPack,
++            };
++            break :blk .{ .dense = .{
++                .w = mw,
++                .width = @intCast(try rd.readU64()),
++                .dims = @intCast(try rd.readU64()),
++                .limit = try rd.readF32(),
++            } };
++        },
++        1 => blk: {
++            const router = try (try rd.readRef()).resolve(slab_ptrs);
++            const bias = try (try rd.readRef()).resolve(slab_ptrs);
++            const fmt_raw = try rd.readU8();
++            if (fmt_raw > @intFromEnum(cuda.experts.Format.bf16)) return error.CorruptRankPack;
++            const routed: cuda.experts.Layer = .{
++                .format = @enumFromInt(fmt_raw),
++                .exl3 = null,
++                .up = try (try rd.readRef()).resolve(slab_ptrs),
++                .down = try (try rd.readRef()).resolve(slab_ptrs),
++                .up_scale = try (try rd.readRef()).resolve(slab_ptrs),
++                .down_scale = try (try rd.readRef()).resolve(slab_ptrs),
++                .width = @intCast(try rd.readU64()),
++                .dims = @intCast(try rd.readU64()),
++                .experts = @intCast(try rd.readU64()),
++                .limit = try rd.readF32(),
++                .after = try rd.readBool(),
++                .relu2 = try rd.readBool(),
++                .swiglu = try rd.readBool(),
++                .shared = try rd.readI32(),
++                .shared_up = try (try rd.readRef()).resolve(slab_ptrs),
++                .shared_down = try (try rd.readRef()).resolve(slab_ptrs),
++            };
++            const has_exl3 = try rd.readBool();
++            const x3: ?exl3.Experts = if (has_exl3) .{
++                .gt = try (try rd.readRef()).resolve(slab_ptrs),
++                .ut = try (try rd.readRef()).resolve(slab_ptrs),
++                .dt = try (try rd.readRef()).resolve(slab_ptrs),
++                .suh_g = try (try rd.readRef()).resolve(slab_ptrs),
++                .suh_u = try (try rd.readRef()).resolve(slab_ptrs),
++                .svh_g = try (try rd.readRef()).resolve(slab_ptrs),
++                .svh_u = try (try rd.readRef()).resolve(slab_ptrs),
++                .suh_d = try (try rd.readRef()).resolve(slab_ptrs),
++                .svh_d = try (try rd.readRef()).resolve(slab_ptrs),
++                .k2 = try (try rd.readRef()).resolve(slab_ptrs),
++                .k2_up = try (try rd.readRef()).resolve(slab_ptrs),
++                .k2_down = try (try rd.readRef()).resolve(slab_ptrs),
++                .uniform_gu = try rd.readU32(),
++                .uniform_d = try rd.readU32(),
++                .shx = try rd.readBool(),
++            } else null;
++            break :blk .{ .moe = .{
++                .router = router,
++                .bias = bias,
++                .routed = routed,
++                .exl3 = x3,
++                .count = @intCast(try rd.readU64()),
++                .shared_gu = try readProj(rd, slab_ptrs),
++                .shared_down = try readProj(rd, slab_ptrs),
++                .shared = @intCast(try rd.readU64()),
++                .top_k = @intCast(try rd.readU64()),
++                .scale = try rd.readF32(),
++                .norm = try rd.readBool(),
++            } };
++        },
++        else => return error.CorruptRankPack,
++    };
++    return .{
++        .index = index,
++        .attn_hc = attn_hc,
++        .ffn_hc = ffn_hc,
++        .in_norm = in_norm,
++        .post_norm = post_norm,
++        .mixer = mixer,
++        .ffn = ffn,
++    };
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Save: stream post-tile GPU buffers into 4 KiB-aligned ~2 GiB slabs with bounded RAM & atomic rename
++// ---------------------------------------------------------------------------------------------------------------------
++
++pub fn save(
++    gpa: Allocator,
++    io: Io,
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    path: []const u8,
++    key: fmt.Key,
++    w: *const weights.Weights,
++    packs: mm_mod.Packed,
++) !void {
++    const t0 = Io.Clock.awake.now(io).toNanoseconds();
++    try stream.synchronize();
++
++    // 1. Plan ~2 GiB slabs covering all owned GPU buffers.
++    const spans = try gpa.alloc(fmt.BufferSpan, w.buffers.items.len);
++    defer gpa.free(spans);
++    for (w.buffers.items, spans) |b, *sp| sp.* = .{ .ptr = b.ptr, .len = b.len };
++
++    var plan = try fmt.planSlabs(gpa, spans, fmt.max_slab_bytes);
++    defer plan.deinit(gpa);
++
++    // 2. Encode Weights + Packed + Named + EXL3 pointer-table relocations into metadata blob.
++    var wr: fmt.Writer = .{ .gpa = gpa };
++    defer wr.deinit();
++    var relocs: std.ArrayList(RelocTable) = .empty;
++    defer {
++        for (relocs.items) |rt| gpa.free(rt.entries);
++        relocs.deinit(gpa);
++    }
++
++    try wr.writeRef(try plan.locate(w.embed));
++    try writeNorm(&wr, &plan, w.norm);
++    try writeProj(&wr, &plan, w.head);
++    try wr.writeU32(@intCast(w.layers.len));
++    for (w.layers) |l| try writeLayer(gpa, d, &wr, &plan, l, &relocs);
++
++    if (w.mtp) |m| {
++        try wr.writeBool(true);
++        try wr.writeRef(try plan.locate(m.enorm));
++        try wr.writeRef(try plan.locate(m.hnorm));
++        try wr.writeRef(try plan.locate(m.eh));
++        try wr.writeRef(try plan.locate(m.norm));
++        try writeLayer(gpa, d, &wr, &plan, m.layer, &relocs);
++        try wr.writeRef(try plan.locate(m.draft.w));
++        try wr.writeRef(try plan.locate(m.draft.s));
++        try wr.writeRef(try plan.locate(m.draft.b));
++        try wr.writeU64(m.draft.n);
++        try wr.writeU64(m.draft.k);
++        try wr.writeU64(m.draft.npad);
++    } else {
++        try wr.writeBool(false);
++    }
++
++    try wr.writeU32(@intCast(w.named.items.len));
++    for (w.named.items) |n| {
++        try wr.writeBytes(n.name);
++        try wr.writeRef(try plan.locate(n.ptr));
++        try wr.writeU64(n.len);
++    }
++
++    try wr.writeU32(@intCast(packs.ptrs.len));
++    for (packs.ptrs, packs.bits) |ptr, bits| {
++        try wr.writeRef(try plan.locate(ptr));
++        try wr.writeU8(bits);
++    }
++
++    try wr.writeU32(@intCast(relocs.items.len));
++    for (relocs.items) |rt| {
++        try wr.writeRef(rt.table_ref);
++        try wr.writeU32(@intCast(rt.entries.len));
++        for (rt.entries) |entry| try wr.writeRef(entry);
++    }
++
++    const offs = try fmt.assignFileOffsets(plan.slabs, wr.buf.items.len);
++    const header_bytes = offs[0];
++    const total_file_bytes = offs[1];
++
++    // 3. Create parent directory and open temporary file beside target for atomic rename.
++    if (std.fs.path.dirname(path)) |parent| {
++        if (parent.len > 0) try Io.Dir.cwd().createDirPath(io, parent);
++    }
++    const pid = std.c.getpid();
++    const tmp_path = try std.fmt.allocPrint(gpa, "{s}.tmp.{d}", .{ path, pid });
++    defer gpa.free(tmp_path);
++    const tmp_z = try fmt.dupeZ(gpa, tmp_path);
++    defer gpa.free(tmp_z);
++    const final_z = try fmt.dupeZ(gpa, path);
++    defer gpa.free(final_z);
++
++    const fd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o644));
++    if (fd < 0) return error.OpenFailed;
++    var committed = false;
++    defer {
++        _ = std.c.close(fd);
++        if (!committed) _ = std.c.unlink(tmp_z.ptr);
++    }
++
++    // Write placeholder header+metadata region padded to `header_bytes`.
++    const hdr_pad = try gpa.alloc(u8, @intCast(header_bytes));
++    defer gpa.free(hdr_pad);
++    @memset(hdr_pad, 0);
++    try fmt.pwriteExact(fd, hdr_pad, 0);
++
++    // 4. Stream every slab in 16 MiB chunks using a single pinned host buffer, hashing each chunk
++    //    with BLAKE3 and periodically flushing + evicting Linux page cache so host RAM stays flat.
++    var host_buf = try cuda.HostBuffer.alloc(d, fmt.chunk_bytes);
++    defer host_buf.free();
++
++    var chunk_hashes: std.ArrayList([32]u8) = .empty;
++    defer chunk_hashes.deinit(gpa);
++
++    var placed_cursor: usize = 0;
++    var flushed_hi: u64 = header_bytes;
++    var written_since_flush: u64 = 0;
++    var total_gpu_bytes: u64 = 0;
++
++    for (plan.slabs, 0..) |*slab, si| {
++        chunk_hashes.clearRetainingCapacity();
++        const slab_idx: u32 = @intCast(si);
++        const slab_end_placed = blk: {
++            var k = placed_cursor;
++            while (k < plan.placed.len and plan.placed[k].slab_idx == slab_idx) : (k += 1) {}
++            break :blk k;
++        };
++        const slab_bufs = plan.placed[placed_cursor..slab_end_placed];
++        placed_cursor = slab_end_placed;
++
++        var buf_i: usize = 0;
++        var chunk_off: u64 = 0;
++        while (chunk_off < slab.gpu_bytes) {
++            const gpu_len: usize = @intCast(@min(slab.gpu_bytes - chunk_off, fmt.chunk_bytes));
++            const disk_len: usize = @intCast(@min(slab.disk_bytes - chunk_off, fmt.chunk_bytes));
++            const chunk_hi = chunk_off + gpu_len;
++            @memset(host_buf.bytes[0..disk_len], 0);
++
++            // Advance past buffers strictly before this chunk.
++            while (buf_i < slab_bufs.len and slab_bufs[buf_i].slab_offset + slab_bufs[buf_i].len <= chunk_off) {
++                buf_i += 1;
++            }
++            var j = buf_i;
++            while (j < slab_bufs.len and slab_bufs[j].slab_offset < chunk_hi) : (j += 1) {
++                const pb = slab_bufs[j];
++                const ov_lo = @max(chunk_off, pb.slab_offset);
++                const ov_hi = @min(chunk_hi, pb.slab_offset + pb.len);
++                const copy_len: usize = @intCast(ov_hi - ov_lo);
++                const dst_off: usize = @intCast(ov_lo - chunk_off);
++                const src_ptr = pb.orig_ptr + (ov_lo - pb.slab_offset);
++                try d.check(d.api.cuMemcpyDtoH_v2(host_buf.bytes[dst_off..].ptr, src_ptr, copy_len), "cuMemcpyDtoH");
++            }
++
++            try chunk_hashes.append(gpa, fmt.hashChunk(host_buf.bytes[0..gpu_len]));
++            const file_pos = slab.file_offset + chunk_off;
++            try fmt.pwriteExact(fd, host_buf.bytes[0..disk_len], file_pos);
++            written_since_flush += disk_len;
++            if (written_since_flush >= flush_interval_bytes) {
++                try fmt.flushData(fd);
++                const now_hi = file_pos + disk_len;
++                fmt.evictCache(fd, flushed_hi, now_hi - flushed_hi);
++                flushed_hi = now_hi;
++                written_since_flush = 0;
++            }
++            chunk_off += gpu_len;
++        }
++        slab.blake3 = fmt.combineChunkHashes(chunk_hashes.items);
++        total_gpu_bytes += slab.gpu_bytes;
++    }
++
++    // 5. Write final header, slab records (with BLAKE3 roots), and metadata at offset 0.
++    const hdr: fmt.Header = .{
++        .magic = fmt.magic,
++        .version = fmt.version,
++        .flags = fmt.flag_has_blake3,
++        .rank = key.rank,
++        .world = key.world,
++        .slab_count = @intCast(plan.slabs.len),
++        .metadata_bytes = wr.buf.items.len,
++        .header_bytes = header_bytes,
++        .total_file_bytes = total_file_bytes,
++        .config_hash = fmt.configHash(key),
++        .checkpoint_digest = key.checkpoint_digest,
++    };
++    const slab_bytes = plan.slabs.len * @sizeOf(fmt.SlabRecord);
++    @memcpy(hdr_pad[0..@sizeOf(fmt.Header)], std.mem.asBytes(&hdr));
++    if (slab_bytes > 0) @memcpy(hdr_pad[@sizeOf(fmt.Header)..][0..slab_bytes], std.mem.sliceAsBytes(plan.slabs));
++    if (wr.buf.items.len > 0) @memcpy(hdr_pad[@sizeOf(fmt.Header) + slab_bytes ..][0..wr.buf.items.len], wr.buf.items);
++    try fmt.pwriteExact(fd, hdr_pad, 0);
++
++    try fmt.flushData(fd);
++    fmt.evictCache(fd, 0, total_file_bytes);
++    if (std.c.rename(tmp_z.ptr, final_z.ptr) != 0) return error.RenameFailed;
++    committed = true;
++
++    const secs = @as(f64, @floatFromInt(Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
++    const gib = @as(f64, @floatFromInt(total_gpu_bytes)) / (1 << 30);
++    std.log.info("glm rank-pack: saved {s}: {d:.2} GiB in {d:.1} s ({d:.2} GiB/s, {d} slabs)", .{
++        path,
++        gib,
++        secs,
++        if (secs > 0) gib / secs else 0.0,
++        plan.slabs.len,
++    });
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Load: parallel O_DIRECT chunk reads into 128 MiB pinned ring overlapped with async HtoD DMA
++// ---------------------------------------------------------------------------------------------------------------------
++
++const SlotState = enum { free, reading, ready, copying };
++
++const RingSlot = struct {
++    host: cuda.HostBuffer = undefined,
++    event: cuda.Event = undefined,
++    has_host: bool = false,
++    has_event: bool = false,
++    state: SlotState = .free,
++    job: fmt.ChunkJob = undefined,
++    copy_seq: u64 = 0,
++};
++
++pub fn tryLoad(
++    gpa: Allocator,
++    io: Io,
++    d: *const cuda.Driver,
++    stream: cuda.Stream,
++    path: []const u8,
++    key: fmt.Key,
++    c: cfg.Config,
++    share: shard.Share,
++    packs_out: *mm_mod.Packed,
++) !weights.Weights {
++    const t0 = Io.Clock.awake.now(io).toNanoseconds();
++
++    var parsed = try fmt.openHeader(gpa, path);
++    defer parsed.deinit();
++
++    const want_hash = fmt.configHash(key);
++    if (!std.mem.eql(u8, &parsed.header.config_hash, &want_hash)) return error.RankPackMismatch;
++    if (!std.mem.eql(u8, &parsed.header.checkpoint_digest, &key.checkpoint_digest)) return error.RankPackMismatch;
++
++    var w: weights.Weights = .{ .gpa = gpa, .config = c, .share = share };
++    errdefer w.deinit();
++
++    // 1. Allocate one contiguous DeviceBuffer per slab.
++    try w.buffers.ensureUnusedCapacity(gpa, parsed.slabs.len);
++    const slab_ptrs = try gpa.alloc(u64, parsed.slabs.len);
++    defer gpa.free(slab_ptrs);
++    var total_gpu_bytes: u64 = 0;
++    for (parsed.slabs, slab_ptrs) |s, *sp| {
++        const buf = try cuda.DeviceBuffer.alloc(d, @intCast(s.gpu_bytes));
++        w.buffers.appendAssumeCapacity(buf);
++        sp.* = buf.ptr;
++        total_gpu_bytes += s.gpu_bytes;
++    }
++
++    // 2. Build 16 MiB aligned read jobs and stream them into GPU memory.
++    const jobs = try fmt.buildChunks(gpa, parsed.slabs);
++    defer gpa.free(jobs);
++
++    const threads_req = envThreads();
++    const verify = envVerify();
++    var used_direct = false;
++    var used_threads: usize = 0;
++
++    if (jobs.len > 0) {
++        const slab_chunk_base = try gpa.alloc(usize, parsed.slabs.len);
++        defer gpa.free(slab_chunk_base);
++        var c_off: usize = 0;
++        for (parsed.slabs, 0..) |s, si| {
++            slab_chunk_base[si] = c_off;
++            c_off += fmt.chunksForSlab(s);
++        }
++        const chunk_hashes: [][32]u8 = if (verify) try gpa.alloc([32]u8, jobs.len) else &.{};
++        defer if (verify) gpa.free(chunk_hashes);
++
++        const path_z = try fmt.dupeZ(gpa, parsed.path);
++        defer gpa.free(path_z);
++        var file = try fmt.openDirect(path_z);
++        defer file.close();
++        var direct_flag = std.atomic.Value(bool).init(file.direct);
++
++        const n_slots: usize = @min(ring_cap, jobs.len);
++        var slots: [ring_cap]RingSlot = @splat(.{});
++        defer {
++            for (slots[0..n_slots]) |*sl| {
++                if (sl.has_event) sl.event.deinit();
++                if (sl.has_host) sl.host.free();
++            }
++        }
++        for (slots[0..n_slots]) |*sl| {
++            sl.host = try cuda.HostBuffer.alloc(d, fmt.chunk_bytes);
++            sl.has_host = true;
++            sl.event = try cuda.Event.init(d, false);
++            sl.has_event = true;
++        }
++
++        const n_threads: usize = @max(@as(usize, 1), @min(@as(usize, threads_req), @min(n_slots, jobs.len)));
++        used_threads = n_threads;
++
++        const Shared = struct {
++            io: Io,
++            fd: std.c.fd_t,
++            direct: *std.atomic.Value(bool),
++            jobs: []const fmt.ChunkJob,
++            slots: []RingSlot,
++            verify: bool,
++            slab_chunk_base: []const usize,
++            chunk_hashes: [][32]u8,
++            mutex: Io.Mutex = .init,
++            cond_free: Io.Condition = .init,
++            cond_ready: Io.Condition = .init,
++            next_job: usize = 0,
++            failed: u32 = 0, // 0=ok, 1=oom, 2=read_failed, 3=cancel
++        };
++
++        var shared: Shared = .{
++            .io = io,
++            .fd = file.fd,
++            .direct = &direct_flag,
++            .jobs = jobs,
++            .slots = slots[0..n_slots],
++            .verify = verify,
++            .slab_chunk_base = slab_chunk_base,
++            .chunk_hashes = chunk_hashes,
++        };
++
++        const readerFn = struct {
++            fn run(sh: *Shared) void {
++                var bounce: ?[]align(fmt.page) u8 = null;
++                defer if (bounce) |b| std.heap.page_allocator.free(b);
++
++                while (true) {
++                    var slot_idx: usize = undefined;
++                    var job: fmt.ChunkJob = undefined;
++
++                    sh.mutex.lockUncancelable(sh.io);
++                    while (true) {
++                        if (sh.failed != 0 or sh.next_job >= sh.jobs.len) {
++                            sh.mutex.unlock(sh.io);
++                            return;
++                        }
++                        var found: ?usize = null;
++                        for (sh.slots, 0..) |sl, si| {
++                            if (sl.state == .free) {
++                                found = si;
++                                break;
++                            }
++                        }
++                        if (found) |si| {
++                            slot_idx = si;
++                            sh.slots[si].state = .reading;
++                            job = sh.jobs[sh.next_job];
++                            sh.next_job += 1;
++                            sh.mutex.unlock(sh.io);
++                            break;
++                        }
++                        sh.cond_free.waitUncancelable(sh.io, &sh.mutex);
++                    }
++
++                    const dst_bytes = sh.slots[slot_idx].host.bytes;
++                    const aligned_direct = (@intFromPtr(dst_bytes.ptr) % fmt.page) == 0;
++                    const read_err: u32 = blk: {
++                        if (aligned_direct) {
++                            const aligned_slice: []align(fmt.page) u8 = @alignCast(dst_bytes);
++                            fmt.readAlignedChunk(sh.fd, sh.direct, aligned_slice, job.file_offset, job.read_len) catch break :blk 2;
++                        } else {
++                            if (bounce == null) {
++                                bounce = std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(fmt.page), fmt.chunk_bytes) catch break :blk 1;
++                            }
++                            fmt.readAlignedChunk(sh.fd, sh.direct, bounce.?, job.file_offset, job.read_len) catch break :blk 2;
++                            @memcpy(dst_bytes[0..job.gpu_len], bounce.?[0..job.gpu_len]);
++                        }
++                        break :blk 0;
++                    };
++
++                    if (read_err != 0) {
++                        sh.mutex.lockUncancelable(sh.io);
++                        if (sh.failed == 0) sh.failed = read_err;
++                        sh.slots[slot_idx].state = .free;
++                        sh.cond_free.broadcast(sh.io);
++                        sh.cond_ready.broadcast(sh.io);
++                        sh.mutex.unlock(sh.io);
++                        return;
++                    }
++
++                    if (sh.verify) {
++                        sh.chunk_hashes[sh.slab_chunk_base[job.slab_idx] + job.chunk_in_slab] =
++                            fmt.hashChunk(dst_bytes[0..job.gpu_len]);
++                    }
++
++                    sh.mutex.lockUncancelable(sh.io);
++                    sh.slots[slot_idx].job = job;
++                    sh.slots[slot_idx].state = .ready;
++                    sh.cond_ready.signal(sh.io);
++                    sh.mutex.unlock(sh.io);
++                }
++            }
++        }.run;
++
++        const ths = try gpa.alloc(std.Thread, n_threads);
++        defer gpa.free(ths);
++        var spawned: usize = 0;
++        defer {
++            shared.mutex.lockUncancelable(io);
++            if (shared.failed == 0) shared.failed = 3;
++            shared.cond_free.broadcast(io);
++            shared.mutex.unlock(io);
++            for (ths[0..spawned]) |th| th.join();
++            stream.synchronize() catch {};
++        }
++
++        for (0..n_threads) |i| {
++            ths[i] = try std.Thread.spawn(.{}, readerFn, .{&shared});
++            spawned += 1;
++        }
++
++        var enqueued: usize = 0;
++        var seq: u64 = 0;
++        var upload_err: ?anyerror = null;
++
++        while (enqueued < jobs.len) {
++            var reaped = false;
++            for (slots[0..n_slots]) |*sl| {
++                shared.mutex.lockUncancelable(io);
++                const is_copying = (sl.state == .copying);
++                shared.mutex.unlock(io);
++                if (!is_copying) continue;
++                const done = sl.event.done() catch |e| {
++                    upload_err = e;
++                    break;
++                };
++                if (done) {
++                    shared.mutex.lockUncancelable(io);
++                    sl.state = .free;
++                    shared.mutex.unlock(io);
++                    reaped = true;
++                }
++            }
++            if (upload_err != null) break;
++            if (reaped) {
++                shared.mutex.lockUncancelable(io);
++                shared.cond_free.broadcast(io);
++                shared.mutex.unlock(io);
++            }
++
++            var ready_idx: ?usize = null;
++            var oldest_copy_idx: ?usize = null;
++            var oldest_seq: u64 = std.math.maxInt(u64);
++            var reader_failed: u32 = 0;
++
++            shared.mutex.lockUncancelable(io);
++            while (true) {
++                reader_failed = shared.failed;
++                if (reader_failed != 0) break;
++                for (slots[0..n_slots], 0..) |sl, si| {
++                    if (sl.state == .ready) {
++                        ready_idx = si;
++                        break;
++                    }
++                    if (sl.state == .copying and sl.copy_seq < oldest_seq) {
++                        oldest_seq = sl.copy_seq;
++                        oldest_copy_idx = si;
++                    }
++                }
++                if (ready_idx != null or oldest_copy_idx != null) break;
++                shared.cond_ready.waitUncancelable(io, &shared.mutex);
++            }
++            shared.mutex.unlock(io);
++
++            if (reader_failed != 0) {
++                upload_err = if (reader_failed == 1) error.OutOfMemory else error.ReadFailed;
++                break;
++            }
++
++            if (ready_idx) |si| {
++                const job = slots[si].job;
++                const dst_ptr = slab_ptrs[job.slab_idx] + job.slab_offset;
++                d.check(d.api.cuMemcpyHtoDAsync_v2(dst_ptr, slots[si].host.bytes.ptr, job.gpu_len, stream.handle), "cuMemcpyHtoDAsync") catch |e| {
++                    upload_err = e;
++                    break;
++                };
++                slots[si].event.record(stream) catch |e| {
++                    upload_err = e;
++                    break;
++                };
++                seq += 1;
++                shared.mutex.lockUncancelable(io);
++                slots[si].copy_seq = seq;
++                slots[si].state = .copying;
++                shared.mutex.unlock(io);
++                enqueued += 1;
++            } else if (oldest_copy_idx) |ci| {
++                slots[ci].event.synchronize() catch |e| {
++                    upload_err = e;
++                    break;
++                };
++                shared.mutex.lockUncancelable(io);
++                slots[ci].state = .free;
++                shared.cond_free.broadcast(io);
++                shared.mutex.unlock(io);
++            }
++        }
++
++        if (upload_err) |e| return e;
++        try stream.synchronize();
++
++        if (verify and (parsed.header.flags & fmt.flag_has_blake3) != 0) {
++            for (parsed.slabs, 0..) |s, si| {
++                const cnt = fmt.chunksForSlab(s);
++                const got = fmt.combineChunkHashes(chunk_hashes[slab_chunk_base[si]..][0..cnt]);
++                if (!std.mem.eql(u8, &got, &s.blake3)) {
++                    std.log.err("glm rank-pack: BLAKE3 mismatch on slab {d} of {s}", .{ si, parsed.path });
++                    return error.ChecksumMismatch;
++                }
++            }
++        }
++        used_direct = direct_flag.load(.acquire);
++    }
++
++    // 3. Reconstruct Weights metadata + Named + sorted Packed + GPU pointer-table relocations.
++    var rd: fmt.Reader = .{ .bytes = parsed.metadata };
++    w.embed = try (try rd.readRef()).resolve(slab_ptrs);
++    w.norm = try readNorm(&rd, slab_ptrs);
++    w.head = try readProj(&rd, slab_ptrs);
++
++    const n_layers = try rd.readU32();
++    w.layers = try gpa.alloc(weights.Layer, n_layers);
++    for (w.layers) |*l| l.* = try readLayer(&rd, slab_ptrs);
++
++    if (try rd.readBool()) {
++        w.mtp = .{
++            .enorm = try (try rd.readRef()).resolve(slab_ptrs),
++            .hnorm = try (try rd.readRef()).resolve(slab_ptrs),
++            .eh = try (try rd.readRef()).resolve(slab_ptrs),
++            .norm = try (try rd.readRef()).resolve(slab_ptrs),
++            .layer = try readLayer(&rd, slab_ptrs),
++            .draft = .{
++                .w = try (try rd.readRef()).resolve(slab_ptrs),
++                .s = try (try rd.readRef()).resolve(slab_ptrs),
++                .b = try (try rd.readRef()).resolve(slab_ptrs),
++                .n = @intCast(try rd.readU64()),
++                .k = @intCast(try rd.readU64()),
++                .npad = @intCast(try rd.readU64()),
++            },
++        };
++    }
++
++    const n_named = try rd.readU32();
++    try w.named.ensureUnusedCapacity(gpa, n_named);
++    for (0..n_named) |_| {
++        const name_raw = try rd.readBytes();
++        const ptr = try (try rd.readRef()).resolve(slab_ptrs);
++        const len: usize = @intCast(try rd.readU64());
++        const name = try gpa.dupe(u8, name_raw);
++        w.named.appendAssumeCapacity(.{ .name = name, .ptr = ptr, .len = len });
++    }
++
++    const n_packs = try rd.readU32();
++    var out_ptrs: []u64 = &.{};
++    errdefer if (out_ptrs.len > 0) gpa.free(out_ptrs);
++    var out_bits: []u8 = &.{};
++    errdefer if (out_bits.len > 0) gpa.free(out_bits);
++    if (n_packs > 0) {
++        out_ptrs = try gpa.alloc(u64, n_packs);
++        out_bits = try gpa.alloc(u8, n_packs);
++        for (out_ptrs, out_bits) |*p, *b| {
++            p.* = try (try rd.readRef()).resolve(slab_ptrs);
++            b.* = try rd.readU8();
++        }
++        // mm_mod.Packed.tiled() binary-searches `ptrs`: re-sort ascending by the new GPU addresses.
++        const Ctx = struct {
++            p: []u64,
++            b: []u8,
++            pub fn lessThan(ctx: @This(), a: usize, b_idx: usize) bool {
++                return ctx.p[a] < ctx.p[b_idx];
++            }
++            pub fn swap(ctx: @This(), a: usize, b_idx: usize) void {
++                std.mem.swap(u64, &ctx.p[a], &ctx.p[b_idx]);
++                std.mem.swap(u8, &ctx.b[a], &ctx.b[b_idx]);
++            }
++        };
++        std.sort.pdqContext(0, out_ptrs.len, Ctx{ .p = out_ptrs, .b = out_bits });
++    }
++
++    // 4. Relocate GPU pointer tables (`exl3.Experts.{gt, ut, dt}`) with the new slab addresses.
++    const n_relocs = try rd.readU32();
++    var reloc_host: std.ArrayList(u64) = .empty;
++    defer reloc_host.deinit(gpa);
++    for (0..n_relocs) |_| {
++        const table_ptr = try (try rd.readRef()).resolve(slab_ptrs);
++        const count = try rd.readU32();
++        try reloc_host.resize(gpa, count);
++        for (reloc_host.items) |*dst| {
++            dst.* = try (try rd.readRef()).resolve(slab_ptrs);
++        }
++        if (count > 0) {
++            try d.check(d.api.cuMemcpyHtoD_v2(table_ptr, reloc_host.items.ptr, count * @sizeOf(u64)), "cuMemcpyHtoD");
++        }
++    }
++
++    if (rd.pos != parsed.metadata.len) return error.CorruptRankPack;
++    try stream.synchronize();
++
++    packs_out.* = .{ .ptrs = out_ptrs, .bits = out_bits };
++
++    const secs = @as(f64, @floatFromInt(Io.Clock.awake.now(io).toNanoseconds() - t0)) / 1e9;
++    const gib = @as(f64, @floatFromInt(total_gpu_bytes)) / (1 << 30);
++    std.log.info("glm load: rank-pack {s}: {d:.2} GiB in {d:.0} ms ({d:.2} GiB/s, {d} slabs, {d} threads, O_DIRECT={}, verify={})", .{
++        parsed.path,
++        gib,
++        secs * 1000.0,
++        if (secs > 0) gib / secs else 0.0,
++        parsed.slabs.len,
++        used_threads,
++        used_direct,
++        verify,
++    });
++    return w;
++}
+diff --git a/zig/src/families/glm/cuda_rank_park.zig b/zig/src/families/glm/cuda_rank_park.zig
+index be0c322..b01c3f7 100644
+--- a/zig/src/families/glm/cuda_rank_park.zig
++++ b/zig/src/families/glm/cuda_rank_park.zig
+@@ -4,14 +4,11 @@ const cuda = @import("cuda");
+ const weights = @import("cuda_weights.zig");
+ const fw = @import("cuda_forward.zig");
+ const sampler = @import("cuda_sampler.zig");
+-const tile = @import("cuda_tile.zig");
+-const mm_mod = @import("cuda_mm.zig");
+ const pages_mod = @import("cuda_pages.zig");
+ const l2pf_mod = @import("cuda_l2pf.zig");
+ const prompt_pair = @import("cuda_prompt_pair.zig");
+ const prompt_solo = @import("cuda_prompt_solo.zig");
+ const snapshots = @import("cuda_snapshots.zig");
+-const load_owner = @import("cuda_load_owner.zig");
+ const dflash_load = @import("dflash_load.zig");
+ const engine = @import("cuda_engine.zig");
+ 
+@@ -119,30 +116,27 @@ pub fn restore(e: *Engine) !void {
+     const layers = try gpa.alloc(u32, if (e.settings.layers > 0) e.settings.layers else e.c.layers);
+     defer gpa.free(layers);
+     for (layers, 0..) |*layer, i| layer.* = @intCast(i);
+-    const Tile = struct {
+-        gpa: std.mem.Allocator,
+-        mk: *const mm_mod.Kernels,
+-        s: cuda.Stream,
+-        d: *const cuda.Driver,
+-        enabled: bool,
+-        dense: u8,
+-        head: u8,
+-        packs: *mm_mod.Packed,
+-        fn apply(t: @This(), w: *weights.Weights) !void {
+-            if (t.enabled) t.packs.* = try tile.tileLinears(t.gpa, w, t.mk, t.s, t.d, t.dense, t.head);
+-        }
+-    };
+-    const tiler: Tile = .{
+-        .gpa = gpa,
+-        .mk = &e.m.mm,
+-        .s = stream,
+-        .d = d,
+-        .enabled = e.settings.tiled,
+-        .dense = e.settings.dense_bits,
+-        .head = e.settings.head_bits,
+-        .packs = &e.packs,
+-    };
+-    e.w = try load_owner.finish(try weights.load(gpa, e.io, d, stream, e.m.tools(), checkpoint, e.c, e.share, layers, e.mtp), tiler, Tile.apply);
++    e.w = try @import("cuda_rank_pack.zig").loadOrBuild(
++        gpa,
++        e.io,
++        d,
++        stream,
++        e.m.tools(),
++        &e.m.mm,
++        checkpoint,
++        e.checkpoint_digest,
++        e.c,
++        e.share,
++        layers,
++        rank,
++        world,
++        e.mtp,
++        e.settings.tiled,
++        e.settings.dense_bits,
++        e.settings.head_bits,
++        e.settings.kda_pad,
++        &e.packs,
++    );
+     errdefer e.w.deinit();
+     errdefer {
+         if (e.packs.ptrs.len > 0) gpa.free(@constCast(e.packs.ptrs));
+diff --git a/zig/src/families/glm/rank_pack_format.zig b/zig/src/families/glm/rank_pack_format.zig
+new file mode 100644
+index 0000000..446895b
+--- /dev/null
++++ b/zig/src/families/glm/rank_pack_format.zig
+@@ -0,0 +1,751 @@
++//! Pure host format, slab packing layout, pointer relocation tables, and O_DIRECT I/O
++//! for GLM-5.3-Flash `.tfrank` pre-sharded weight packs.
++//!
++//! File layout (all little-endian):
++//!   [0 .. Header]
++//!   [Header .. SlabRecord * slab_count]
++//!   [.. MetaBlob (metadata_bytes)]
++//!   [.. zero padding to 4096-byte page boundary (header_bytes)]
++//!   [slab 0: disk_bytes (multiple of 4096, gpu_bytes of live GPU data)]
++//!   [slab 1: disk_bytes ...]
++//!   ...
++//!
++//! Each slab holds 256-byte-aligned post-tile GPU weight buffers (capped at 2 GiB per slab
++//! unless a single buffer exceeds 2 GiB). On load, each slab becomes one `cuda.DeviceBuffer`,
++//! streamed via parallel O_DIRECT reads into a bounded pinned host ring and async HtoD DMA.
++const std = @import("std");
++const builtin = @import("builtin");
++
++const Allocator = std.mem.Allocator;
++
++pub const magic: [8]u8 = "TFRKGLM1".*;
++pub const version: u32 = 1;
++pub const page: u64 = 4096;
++pub const tensor_align: u64 = 256;
++pub const max_slab_bytes: u64 = 2 << 30; // 2 GiB
++pub const chunk_bytes: usize = 16 << 20; // 16 MiB O_DIRECT chunk
++pub const flag_has_blake3: u32 = 1 << 0;
++pub const null_slab: u32 = std.math.maxInt(u32);
++
++pub const Key = struct {
++    rank: u32,
++    world: u32,
++    checkpoint_digest: [32]u8,
++    layers_len: u32,
++    mtp: bool,
++    tiled: bool,
++    dense_bits: u8,
++    head_bits: u8,
++    kda_pad: bool,
++    exl3: bool,
++};
++
++/// Deterministic configuration fingerprint stored in the `.tfrank` header.
++/// Intentionally excludes binary/source hashes so engine rebuilds never invalidate packed weights.
++pub fn configHash(key: Key) [32]u8 {
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    h.update(&magic);
++    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, version)));
++    const ints = [_]u32{
++        key.rank,
++        key.world,
++        key.layers_len,
++        @intFromBool(key.mtp),
++        @intFromBool(key.tiled),
++        key.dense_bits,
++        key.head_bits,
++        @intFromBool(key.kda_pad),
++        @intFromBool(key.exl3),
++    };
++    for (ints) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, v)));
++    h.update(&key.checkpoint_digest);
++    var out: [32]u8 = undefined;
++    h.final(&out);
++    return out;
++}
++
++pub fn alignUp(n: u64, a: u64) !u64 {
++    return (try std.math.add(u64, n, a - 1)) & ~(a - 1);
++}
++
++pub const Header = extern struct {
++    magic: [8]u8,
++    version: u32,
++    flags: u32,
++    rank: u32,
++    world: u32,
++    slab_count: u32,
++    _pad0: u32 = 0,
++    metadata_bytes: u64,
++    header_bytes: u64,
++    total_file_bytes: u64,
++    config_hash: [32]u8,
++    checkpoint_digest: [32]u8,
++    reserved: u64 = 0,
++};
++
++pub const SlabRecord = extern struct {
++    file_offset: u64,
++    gpu_bytes: u64,
++    disk_bytes: u64,
++    blake3: [32]u8,
++};
++
++pub const PtrRef = extern struct {
++    slab: u32,
++    _pad: u32 = 0,
++    offset: u64,
++
++    pub const none: PtrRef = .{ .slab = null_slab, .offset = 0 };
++
++    pub fn isNull(self: PtrRef) bool {
++        return self.slab == null_slab;
++    }
++
++    pub fn resolve(self: PtrRef, slab_ptrs: []const u64) !u64 {
++        if (self.slab == null_slab) return 0;
++        if (self.slab >= slab_ptrs.len) return error.CorruptRankPack;
++        return try std.math.add(u64, slab_ptrs[self.slab], self.offset);
++    }
++};
++
++/// A single original GPU buffer placed inside a packed slab.
++pub const PlacedBuffer = struct {
++    orig_ptr: u64,
++    len: u64,
++    slab_idx: u32,
++    slab_offset: u64,
++};
++
++pub const SlabPlan = struct {
++    /// Original buffers in slab packing order (for streaming GPU -> file).
++    placed: []PlacedBuffer,
++    /// Original buffers sorted ascending by `orig_ptr` (for fast interior pointer lookup).
++    by_ptr: []PlacedBuffer,
++    /// Planned slabs with `file_offset`, `gpu_bytes`, `disk_bytes` (zero hashes until written).
++    slabs: []SlabRecord,
++
++    pub fn deinit(self: *SlabPlan, gpa: Allocator) void {
++        gpa.free(self.placed);
++        gpa.free(self.by_ptr);
++        gpa.free(self.slabs);
++        self.* = undefined;
++    }
++
++    /// Maps any live GPU pointer (either a buffer start or an interior offset, or 0) to a `PtrRef`.
++    pub fn locate(self: *const SlabPlan, ptr: u64) !PtrRef {
++        if (ptr == 0) return PtrRef.none;
++        var lo: usize = 0;
++        var hi: usize = self.by_ptr.len;
++        while (lo < hi) {
++            const mid = lo + (hi - lo) / 2;
++            const b = self.by_ptr[mid];
++            if (ptr < b.orig_ptr) {
++                hi = mid;
++            } else if (ptr >= b.orig_ptr + b.len) {
++                lo = mid + 1;
++            } else {
++                return .{
++                    .slab = b.slab_idx,
++                    .offset = b.slab_offset + (ptr - b.orig_ptr),
++                };
++            }
++        }
++        return error.PointerNotInWeights;
++    }
++};
++
++pub const BufferSpan = struct {
++    ptr: u64,
++    len: usize,
++};
++
++/// Packs a list of device buffers into 256-byte-aligned slabs capped at `slab_cap` bytes.
++pub fn planSlabs(gpa: Allocator, bufs: []const BufferSpan, slab_cap: u64) !SlabPlan {
++    var placed: std.ArrayList(PlacedBuffer) = .empty;
++    errdefer placed.deinit(gpa);
++    var slabs: std.ArrayList(SlabRecord) = .empty;
++    errdefer slabs.deinit(gpa);
++
++    var cur_slab_bytes: u64 = 0;
++    var has_open_slab = false;
++
++    for (bufs) |b| {
++        if (b.len == 0) continue;
++        const blen: u64 = @intCast(b.len);
++        const aligned_cur = if (has_open_slab) try alignUp(cur_slab_bytes, tensor_align) else 0;
++        if (has_open_slab and aligned_cur + blen > slab_cap and cur_slab_bytes > 0) {
++            const disk = try alignUp(cur_slab_bytes, page);
++            try slabs.append(gpa, .{
++                .file_offset = 0,
++                .gpu_bytes = cur_slab_bytes,
++                .disk_bytes = disk,
++                .blake3 = @splat(0),
++            });
++            cur_slab_bytes = 0;
++            has_open_slab = false;
++        }
++        const off = if (has_open_slab) try alignUp(cur_slab_bytes, tensor_align) else 0;
++        const slab_idx: u32 = @intCast(slabs.items.len);
++        try placed.append(gpa, .{
++            .orig_ptr = b.ptr,
++            .len = blen,
++            .slab_idx = slab_idx,
++            .slab_offset = off,
++        });
++        cur_slab_bytes = try std.math.add(u64, off, blen);
++        has_open_slab = true;
++    }
++    if (has_open_slab) {
++        const disk = try alignUp(cur_slab_bytes, page);
++        try slabs.append(gpa, .{
++            .file_offset = 0,
++            .gpu_bytes = cur_slab_bytes,
++            .disk_bytes = disk,
++            .blake3 = @splat(0),
++        });
++    }
++
++    const placed_slice = try placed.toOwnedSlice(gpa);
++    errdefer gpa.free(placed_slice);
++    const by_ptr = try gpa.dupe(PlacedBuffer, placed_slice);
++    errdefer gpa.free(by_ptr);
++    std.sort.pdq(PlacedBuffer, by_ptr, {}, struct {
++        fn lessThan(_: void, a: PlacedBuffer, b: PlacedBuffer) bool {
++            return a.orig_ptr < b.orig_ptr;
++        }
++    }.lessThan);
++    // Reject overlapping buffer ranges so binary search is unambiguous.
++    for (1..by_ptr.len) |i| {
++        if (by_ptr[i - 1].orig_ptr + by_ptr[i - 1].len > by_ptr[i].orig_ptr) return error.OverlappingBuffers;
++    }
++    const slabs_slice = try slabs.toOwnedSlice(gpa);
++    return .{
++        .placed = placed_slice,
++        .by_ptr = by_ptr,
++        .slabs = slabs_slice,
++    };
++}
++
++/// Assigns page-aligned `file_offset` to every slab and returns `{ header_bytes, total_file_bytes }`.
++pub fn assignFileOffsets(slabs: []SlabRecord, metadata_bytes: u64) ![2]u64 {
++    const raw_hdr = @sizeOf(Header) + slabs.len * @sizeOf(SlabRecord) + metadata_bytes;
++    const header_bytes = try alignUp(raw_hdr, page);
++    var off = header_bytes;
++    for (slabs) |*s| {
++        s.file_offset = off;
++        off = try std.math.add(u64, off, s.disk_bytes);
++    }
++    return .{ header_bytes, off };
++}
++
++pub const ChunkJob = struct {
++    slab_idx: u32,
++    chunk_in_slab: u32,
++    file_offset: u64,
++    slab_offset: u64,
++    read_len: usize,
++    gpu_len: usize,
++};
++
++pub fn chunksForSlab(s: SlabRecord) usize {
++    if (s.gpu_bytes == 0) return 0;
++    return @intCast((s.gpu_bytes + chunk_bytes - 1) / chunk_bytes);
++}
++
++pub fn buildChunks(gpa: Allocator, slabs: []const SlabRecord) ![]ChunkJob {
++    var total: usize = 0;
++    for (slabs) |s| total += chunksForSlab(s);
++    const jobs = try gpa.alloc(ChunkJob, total);
++    var idx: usize = 0;
++    for (slabs, 0..) |s, si| {
++        var off: u64 = 0;
++        var ci: u32 = 0;
++        while (off < s.gpu_bytes) : (ci += 1) {
++            const rem_gpu = s.gpu_bytes - off;
++            const gpu_len: usize = @intCast(@min(rem_gpu, chunk_bytes));
++            const rem_disk = s.disk_bytes - off;
++            const read_len: usize = @intCast(@min(rem_disk, chunk_bytes));
++            jobs[idx] = .{
++                .slab_idx = @intCast(si),
++                .chunk_in_slab = ci,
++                .file_offset = s.file_offset + off,
++                .slab_offset = off,
++                .read_len = read_len,
++                .gpu_len = gpu_len,
++            };
++            idx += 1;
++            off += gpu_len;
++        }
++    }
++    return jobs;
++}
++
++pub fn hashChunk(bytes: []const u8) [32]u8 {
++    var out: [32]u8 = undefined;
++    std.crypto.hash.Blake3.hash(bytes, &out, .{});
++    return out;
++}
++
++pub fn combineChunkHashes(hashes: []const [32]u8) [32]u8 {
++    var h = std.crypto.hash.Blake3.init(.{});
++    for (hashes) |ch| h.update(&ch);
++    var out: [32]u8 = undefined;
++    h.final(&out);
++    return out;
++}
++
++/// Simple binary encoder/decoder for the metadata section of `.tfrank`.
++pub const Writer = struct {
++    gpa: Allocator,
++    buf: std.ArrayList(u8) = .empty,
++
++    pub fn deinit(self: *Writer) void {
++        self.buf.deinit(self.gpa);
++    }
++
++    pub fn writeU8(self: *Writer, v: u8) !void {
++        try self.buf.append(self.gpa, v);
++    }
++
++    pub fn writeBool(self: *Writer, v: bool) !void {
++        try self.writeU8(@intFromBool(v));
++    }
++
++    pub fn writeU32(self: *Writer, v: u32) !void {
++        const le = std.mem.nativeToLittle(u32, v);
++        try self.buf.appendSlice(self.gpa, std.mem.asBytes(&le));
++    }
++
++    pub fn writeI32(self: *Writer, v: i32) !void {
++        try self.writeU32(@bitCast(v));
++    }
++
++    pub fn writeU64(self: *Writer, v: u64) !void {
++        const le = std.mem.nativeToLittle(u64, v);
++        try self.buf.appendSlice(self.gpa, std.mem.asBytes(&le));
++    }
++
++    pub fn writeF32(self: *Writer, v: f32) !void {
++        try self.writeU32(@bitCast(v));
++    }
++
++    pub fn writeRef(self: *Writer, r: PtrRef) !void {
++        try self.writeU32(r.slab);
++        try self.writeU64(r.offset);
++    }
++
++    pub fn writeBytes(self: *Writer, bytes: []const u8) !void {
++        try self.writeU32(@intCast(bytes.len));
++        try self.buf.appendSlice(self.gpa, bytes);
++    }
++};
++
++pub const Reader = struct {
++    bytes: []const u8,
++    pos: usize = 0,
++
++    pub fn readExact(self: *Reader, n: usize) ![]const u8 {
++        if (self.pos + n > self.bytes.len) return error.CorruptRankPack;
++        const out = self.bytes[self.pos..][0..n];
++        self.pos += n;
++        return out;
++    }
++
++    pub fn readU8(self: *Reader) !u8 {
++        return (try self.readExact(1))[0];
++    }
++
++    pub fn readBool(self: *Reader) !bool {
++        const b = try self.readU8();
++        return switch (b) {
++            0 => false,
++            1 => true,
++            else => error.CorruptRankPack,
++        };
++    }
++
++    pub fn readU32(self: *Reader) !u32 {
++        const s = try self.readExact(4);
++        return std.mem.readInt(u32, s[0..4], .little);
++    }
++
++    pub fn readI32(self: *Reader) !i32 {
++        return @bitCast(try self.readU32());
++    }
++
++    pub fn readU64(self: *Reader) !u64 {
++        const s = try self.readExact(8);
++        return std.mem.readInt(u64, s[0..8], .little);
++    }
++
++    pub fn readF32(self: *Reader) !f32 {
++        return @bitCast(try self.readU32());
++    }
++
++    pub fn readRef(self: *Reader) !PtrRef {
++        const slab = try self.readU32();
++        const offset = try self.readU64();
++        return .{ .slab = slab, .offset = offset };
++    }
++
++    pub fn readBytes(self: *Reader) ![]const u8 {
++        const len = try self.readU32();
++        return try self.readExact(len);
++    }
++};
++
++/// Resolves `<raw>/rank<r>of<w>.tfrank` if `<raw>` is a directory (or doesn't end with `.tfrank`),
++/// or returns `<raw>` directly if it ends with `.tfrank`.
++pub fn resolvePath(gpa: Allocator, raw: []const u8, rank: usize, world: usize) ![]u8 {
++    const trimmed = std.mem.trimEnd(u8, raw, "/");
++    if (std.mem.endsWith(u8, trimmed, ".tfrank")) {
++        const z = try dupeZ(gpa, trimmed);
++        defer gpa.free(z);
++        const dfd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true }, @as(c_uint, 0));
++        if (dfd >= 0) {
++            _ = std.c.close(dfd);
++        } else {
++            const ffd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
++            if (ffd >= 0) {
++                _ = std.c.close(ffd);
++                return gpa.dupe(u8, trimmed);
++            }
++        }
++    }
++    return std.fmt.allocPrint(gpa, "{s}/rank{d}of{d}.tfrank", .{ trimmed, rank, world });
++}
++
++pub fn dupeZ(gpa: Allocator, s: []const u8) ![:0]u8 {
++    const out = try gpa.allocSentinel(u8, s.len, 0);
++    @memcpy(out, s);
++    return out;
++}
++
++pub const DirectFile = struct {
++    fd: std.c.fd_t,
++    direct: bool,
++
++    pub fn close(self: *DirectFile) void {
++        if (!self.direct) evictCache(self.fd, 0, 0);
++        _ = std.c.close(self.fd);
++        self.* = undefined;
++    }
++};
++
++pub fn openDirect(path_z: [:0]const u8) !DirectFile {
++    if (builtin.os.tag == .linux) {
++        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true }, @as(c_uint, 0));
++        if (fd >= 0) return .{ .fd = fd, .direct = true };
++    }
++    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
++    if (fd < 0) return error.FileNotFound;
++    return .{ .fd = fd, .direct = false };
++}
++
++fn clearDirect(fd: std.c.fd_t) bool {
++    if (builtin.os.tag != .linux) return false;
++    const direct_flag: c_int = @bitCast(@as(u32, @bitCast(std.c.O{ .DIRECT = true })));
++    const flags = std.c.fcntl(fd, std.c.F.GETFL);
++    if (flags < 0) return false;
++    return std.c.fcntl(fd, std.c.F.SETFL, flags & ~direct_flag) >= 0;
++}
++
++pub fn readAlignedChunk(
++    fd: std.c.fd_t,
++    direct_flag: *std.atomic.Value(bool),
++    buf: []align(page) u8,
++    file_offset: u64,
++    read_len: usize,
++) !void {
++    if (read_len > buf.len) return error.BufferTooSmall;
++    var got: usize = 0;
++    while (got < read_len) {
++        const aligned = direct_flag.load(.acquire);
++        const at: usize = if (aligned) std.mem.alignBackward(usize, got, page) else got;
++        const ask = read_len - at;
++        const n = std.c.pread(fd, buf.ptr + at, ask, @intCast(file_offset + at));
++        if (n < 0) {
++            const e = std.c.errno(n);
++            if (e == .INTR) continue;
++            if (builtin.os.tag == .linux and e == .INVAL and aligned) {
++                if (clearDirect(fd)) {
++                    direct_flag.store(false, .release);
++                    continue;
++                }
++            }
++            return error.ReadFailed;
++        }
++        if (n == 0) return error.EndOfFile;
++        const next = at + @as(usize, @intCast(n));
++        if (next <= got) return error.EndOfFile;
++        got = next;
++    }
++}
++
++pub fn preadExact(fd: std.c.fd_t, dst: []u8, file_offset: u64) !void {
++    var got: usize = 0;
++    while (got < dst.len) {
++        const n = std.c.pread(fd, dst.ptr + got, dst.len - got, @intCast(file_offset + got));
++        if (n < 0) {
++            if (std.c.errno(n) == .INTR) continue;
++            return error.ReadFailed;
++        }
++        if (n == 0) return error.EndOfFile;
++        got += @intCast(n);
++    }
++}
++
++pub fn pwriteExact(fd: std.c.fd_t, src: []const u8, file_offset: u64) !void {
++    var sent: usize = 0;
++    while (sent < src.len) {
++        const n = std.c.pwrite(fd, src.ptr + sent, src.len - sent, @intCast(file_offset + sent));
++        if (n < 0) {
++            if (std.c.errno(n) == .INTR) continue;
++            return error.WriteFailed;
++        }
++        if (n == 0) return error.WriteFailed;
++        sent += @intCast(n);
++    }
++}
++
++pub fn evictCache(fd: std.c.fd_t, off: u64, len: u64) void {
++    if (builtin.os.tag == .linux) {
++        _ = std.os.linux.fadvise(fd, @intCast(off), @intCast(len), std.os.linux.POSIX_FADV.DONTNEED);
++    }
++}
++
++pub fn flushData(fd: std.c.fd_t) !void {
++    if (builtin.os.tag == .linux) {
++        if (std.c.fdatasync(fd) != 0) return error.SyncFailed;
++    } else {
++        if (std.c.fsync(fd) != 0) return error.SyncFailed;
++    }
++}
++
++pub const ParsedHeader = struct {
++    gpa: Allocator,
++    path: []u8,
++    header: Header,
++    slabs: []SlabRecord,
++    metadata: []u8,
++
++    pub fn deinit(self: *ParsedHeader) void {
++        self.gpa.free(self.path);
++        self.gpa.free(self.slabs);
++        self.gpa.free(self.metadata);
++        self.* = undefined;
++    }
++};
++
++pub fn openHeader(gpa: Allocator, path: []const u8) !ParsedHeader {
++    const path_z = try dupeZ(gpa, path);
++    defer gpa.free(path_z);
++    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c_uint, 0));
++    if (fd < 0) return error.FileNotFound;
++    defer _ = std.c.close(fd);
++
++    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
++    if (end < 0) return error.ReadFailed;
++    const file_size: u64 = @intCast(end);
++    if (file_size < @sizeOf(Header)) return error.CorruptRankPack;
++
++    var hdr: Header = undefined;
++    try preadExact(fd, std.mem.asBytes(&hdr), 0);
++    if (!std.mem.eql(u8, &hdr.magic, &magic)) return error.InvalidMagic;
++    if (hdr.version != version) return error.UnsupportedVersion;
++    if (hdr.total_file_bytes != file_size) return error.TruncatedRankPack;
++    if (hdr.header_bytes > file_size or (hdr.header_bytes % page) != 0) return error.CorruptRankPack;
++    if (hdr.slab_count > 65536) return error.CorruptRankPack;
++    if (hdr.metadata_bytes > (256 << 20)) return error.CorruptRankPack;
++
++    const slab_bytes = @as(u64, hdr.slab_count) * @sizeOf(SlabRecord);
++    const raw_hdr = try std.math.add(u64, @sizeOf(Header), try std.math.add(u64, slab_bytes, hdr.metadata_bytes));
++    if ((try alignUp(raw_hdr, page)) != hdr.header_bytes) return error.CorruptRankPack;
++
++    const slabs = try gpa.alloc(SlabRecord, hdr.slab_count);
++    errdefer gpa.free(slabs);
++    if (slabs.len > 0) try preadExact(fd, std.mem.sliceAsBytes(slabs), @sizeOf(Header));
++
++    var expect_off = hdr.header_bytes;
++    for (slabs) |s| {
++        if (s.file_offset != expect_off or (s.file_offset % page) != 0 or (s.disk_bytes % page) != 0) return error.CorruptRankPack;
++        if (s.gpu_bytes > s.disk_bytes or (try alignUp(s.gpu_bytes, page)) != s.disk_bytes) return error.CorruptRankPack;
++        expect_off = try std.math.add(u64, expect_off, s.disk_bytes);
++    }
++    if (expect_off != hdr.total_file_bytes) return error.CorruptRankPack;
++
++    const metadata = try gpa.alloc(u8, @intCast(hdr.metadata_bytes));
++    errdefer gpa.free(metadata);
++    if (metadata.len > 0) try preadExact(fd, metadata, @sizeOf(Header) + slab_bytes);
++
++    const path_copy = try gpa.dupe(u8, path);
++    return .{
++        .gpa = gpa,
++        .path = path_copy,
++        .header = hdr,
++        .slabs = slabs,
++        .metadata = metadata,
++    };
++}
++
++test "configHash distinguishes rank, bits, kda_pad, mtp, and checkpoint digest" {
++    const base: Key = .{
++        .rank = 0,
++        .world = 2,
++        .checkpoint_digest = @splat(0x11),
++        .layers_len = 61,
++        .mtp = false,
++        .tiled = true,
++        .dense_bits = 8,
++        .head_bits = 16,
++        .kda_pad = false,
++        .exl3 = true,
++    };
++    const h0 = configHash(base);
++    var k1 = base;
++    k1.rank = 1;
++    try std.testing.expect(!std.mem.eql(u8, &h0, &configHash(k1)));
++    var k2 = base;
++    k2.dense_bits = 16;
++    try std.testing.expect(!std.mem.eql(u8, &h0, &configHash(k2)));
++    var k3 = base;
++    k3.kda_pad = true;
++    try std.testing.expect(!std.mem.eql(u8, &h0, &configHash(k3)));
++    var k4 = base;
++    k4.mtp = true;
++    try std.testing.expect(!std.mem.eql(u8, &h0, &configHash(k4)));
++    var k5 = base;
++    k5.checkpoint_digest[31] = 0x22;
++    try std.testing.expect(!std.mem.eql(u8, &h0, &configHash(k5)));
++}
++
++test "planSlabs packs 256-aligned buffers, splits at slab_cap, and locates interior pointers" {
++    const gpa = std.testing.allocator;
++    const bufs = [_]BufferSpan{
++        .{ .ptr = 0x1000_0000, .len = 300 },
++        .{ .ptr = 0x2000_0000, .len = 500 },
++        .{ .ptr = 0x3000_0000, .len = 1500 }, // forces split when cap = 1536
++        .{ .ptr = 0x4000_0000, .len = 0 }, // zero-length skipped
++    };
++    var plan = try planSlabs(gpa, &bufs, 1536);
++    defer plan.deinit(gpa);
++
++    try std.testing.expectEqual(@as(usize, 2), plan.slabs.len);
++    try std.testing.expectEqual(@as(u64, 512 + 500), plan.slabs[0].gpu_bytes);
++    try std.testing.expectEqual(@as(u64, page), plan.slabs[0].disk_bytes);
++    try std.testing.expectEqual(@as(u64, 1500), plan.slabs[1].gpu_bytes);
++
++    // Null pointer maps to PtrRef.none and resolves to 0.
++    const r_null = try plan.locate(0);
++    try std.testing.expect(r_null.isNull());
++    try std.testing.expectEqual(@as(u64, 0), try r_null.resolve(&.{ 0xA000, 0xB000 }));
++
++    // Interior pointer inside buffer 1 (offset +128) maps accurately.
++    const r1 = try plan.locate(0x2000_0000 + 128);
++    try std.testing.expectEqual(@as(u32, 0), r1.slab);
++    try std.testing.expectEqual(@as(u64, 512 + 128), r1.offset);
++    try std.testing.expectEqual(@as(u64, 0xA000 + 512 + 128), try r1.resolve(&.{ 0xA000, 0xB000 }));
++
++    // Pointer in second slab.
++    const r2 = try plan.locate(0x3000_0000 + 64);
++    try std.testing.expectEqual(@as(u32, 1), r2.slab);
++    try std.testing.expectEqual(@as(u64, 64), r2.offset);
++    try std.testing.expectEqual(@as(u64, 0xB000 + 64), try r2.resolve(&.{ 0xA000, 0xB000 }));
++
++    // Unowned pointer is rejected.
++    try std.testing.expectError(error.PointerNotInWeights, plan.locate(0x9000_0000));
++}
++
++test "Writer/Reader round-trip and header + O_DIRECT chunk read round-trip" {
++    const gpa = std.testing.allocator;
++    var w: Writer = .{ .gpa = gpa };
++    defer w.deinit();
++    try w.writeU8(7);
++    try w.writeBool(true);
++    try w.writeU32(0x1234_5678);
++    try w.writeI32(-42);
++    try w.writeU64(0xDEAD_BEEF_CAFE_BABE);
++    try w.writeF32(3.5);
++    try w.writeRef(.{ .slab = 3, .offset = 1024 });
++    try w.writeBytes("layers.0.moe.exl3.gt");
++
++    var r: Reader = .{ .bytes = w.buf.items };
++    try std.testing.expectEqual(@as(u8, 7), try r.readU8());
++    try std.testing.expectEqual(true, try r.readBool());
++    try std.testing.expectEqual(@as(u32, 0x1234_5678), try r.readU32());
++    try std.testing.expectEqual(@as(i32, -42), try r.readI32());
++    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF_CAFE_BABE), try r.readU64());
++    try std.testing.expectEqual(@as(f32, 3.5), try r.readF32());
++    const ref = try r.readRef();
++    try std.testing.expectEqual(@as(u32, 3), ref.slab);
++    try std.testing.expectEqual(@as(u64, 1024), ref.offset);
++    try std.testing.expectEqualStrings("layers.0.moe.exl3.gt", try r.readBytes());
++    try std.testing.expectEqual(w.buf.items.len, r.pos);
++
++    // Write a tiny valid .tfrank file to /tmp and read it back through openHeader + readAlignedChunk.
++    const tmp_path = "/tmp/glm_rank_pack_format_test.tfrank";
++    const tmp_z = try dupeZ(gpa, tmp_path);
++    defer gpa.free(tmp_z);
++    defer _ = std.c.unlink(tmp_z.ptr);
++
++    var slabs = [_]SlabRecord{.{
++        .file_offset = 0,
++        .gpu_bytes = 5000,
++        .disk_bytes = 8192,
++        .blake3 = @splat(0),
++    }};
++    const offs = try assignFileOffsets(&slabs, w.buf.items.len);
++    const payload = try gpa.alignedAlloc(u8, .fromByteUnits(page), 8192);
++    defer gpa.free(payload);
++    @memset(payload, 0);
++    for (0..5000) |i| payload[i] = @truncate(i * 13 + 5);
++    const ch_hash = hashChunk(payload[0..5000]);
++    slabs[0].blake3 = combineChunkHashes(&.{ch_hash});
++
++    const hdr: Header = .{
++        .magic = magic,
++        .version = version,
++        .flags = flag_has_blake3,
++        .rank = 0,
++        .world = 2,
++        .slab_count = 1,
++        .metadata_bytes = w.buf.items.len,
++        .header_bytes = offs[0],
++        .total_file_bytes = offs[1],
++        .config_hash = @splat(0xAA),
++        .checkpoint_digest = @splat(0xBB),
++    };
++
++    const wfd = std.c.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o644));
++    try std.testing.expect(wfd >= 0);
++    {
++        defer _ = std.c.close(wfd);
++        const hdr_pad = try gpa.alloc(u8, @intCast(offs[0]));
++        defer gpa.free(hdr_pad);
++        @memset(hdr_pad, 0);
++        @memcpy(hdr_pad[0..@sizeOf(Header)], std.mem.asBytes(&hdr));
++        @memcpy(hdr_pad[@sizeOf(Header)..][0..@sizeOf(SlabRecord)], std.mem.sliceAsBytes(&slabs));
++        @memcpy(hdr_pad[@sizeOf(Header) + @sizeOf(SlabRecord) ..][0..w.buf.items.len], w.buf.items);
++        try pwriteExact(wfd, hdr_pad, 0);
++        try pwriteExact(wfd, payload, slabs[0].file_offset);
++    }
++
++    var parsed = try openHeader(gpa, tmp_path);
++    defer parsed.deinit();
++    try std.testing.expectEqual(@as(u32, 1), parsed.header.slab_count);
++    try std.testing.expectEqualSlices(u8, w.buf.items, parsed.metadata);
++
++    const jobs = try buildChunks(gpa, parsed.slabs);
++    defer gpa.free(jobs);
++    try std.testing.expectEqual(@as(usize, 1), jobs.len);
++    var df = try openDirect(tmp_z);
++    defer df.close();
++    var dflag = std.atomic.Value(bool).init(df.direct);
++    const read_buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), 8192);
++    defer gpa.free(read_buf);
++    try readAlignedChunk(df.fd, &dflag, read_buf, jobs[0].file_offset, jobs[0].read_len);
++    try std.testing.expectEqualSlices(u8, payload[0..5000], read_buf[0..jobs[0].gpu_len]);
++    const got_root = combineChunkHashes(&.{hashChunk(read_buf[0..jobs[0].gpu_len])});
++    try std.testing.expectEqualSlices(u8, &parsed.slabs[0].blake3, &got_root);
++}

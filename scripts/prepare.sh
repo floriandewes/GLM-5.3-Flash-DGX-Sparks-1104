@@ -82,6 +82,9 @@ validate_config() {
   [[ "$KV_SHARD" == 0 || ( "$KV" == fp8 && "$KV_PAGES" == on && "$DRAFTER" != mtp && "$PARALLEL" != 1 ) ]] \
     || fail E_CONFIG 'KV_SHARD=1 needs KV=fp8, KV_PAGES=on, DRAFTER=dflash2 or none, and PARALLEL=auto or above 1.'
   [[ "$L2PF" =~ ^[01]$ ]] || fail E_CONFIG 'L2PF must be 0 or 1 (TF_GLM_L2PF).'
+  [[ "$RANK_PACK" =~ ^[01]$ ]] || fail E_CONFIG 'RANK_PACK must be 0 or 1.'
+  [[ "$RANK_PACK_VERIFY" =~ ^[01]$ ]] || fail E_CONFIG 'RANK_PACK_VERIFY must be 0 or 1.'
+  [[ "$RANK_PACK_THREADS" =~ ^[1-9][0-9]*$ && RANK_PACK_THREADS -le 32 ]] || fail E_CONFIG 'RANK_PACK_THREADS must be 1-32.'
   is_number "$LEARN_MIN_FREE_GIB" || fail E_CONFIG 'LEARN_MIN_FREE_GIB must be a number of GiB.'
   [[ -z "$PROMPT_CACHE_MIN_GIB" ]] || is_number "$PROMPT_CACHE_MIN_GIB" \
     || fail E_CONFIG 'PROMPT_CACHE_MIN_GIB must be empty (no check) or a number of GiB.'
@@ -129,7 +132,7 @@ validate_config() {
   [[ "$HOST" =~ ^[A-Za-z0-9.:_-]+$ ]] || fail E_CONFIG 'HOST must be an address or host name.'
   [[ "$IMAGE" == '' || "$IMAGE" =~ ^[a-z0-9][a-z0-9._/:@-]*$ ]] || fail E_CONFIG 'IMAGE is not a valid image reference.'
   [[ "$TF_BIN" == /* ]] || fail E_CONFIG 'TF_BIN must be an absolute path inside the image.'
-  for key in DATA_DIR MODEL_DIR DFLASH2_DIR CACHE_DIR STATE_DIR LOG_DIR WORKER_MODEL_DIR WORKER_DFLASH2_DIR WORKER_CACHE_DIR WORKER_STATE_DIR WORKER_OVERLAY; do
+  for key in DATA_DIR MODEL_DIR DFLASH2_DIR CACHE_DIR STATE_DIR LOG_DIR WORKER_MODEL_DIR WORKER_DFLASH2_DIR WORKER_CACHE_DIR WORKER_STATE_DIR WORKER_OVERLAY RANK_PACK_DIR WORKER_RANK_PACK_DIR; do
     path=${!key}
     [[ "$path" == /* && "$path" != *:* && "$path" != *$'\n'* && "$path" != *,* ]] || fail E_CONFIG "$key must be an absolute path without colons, commas or newlines."
   done

@@ -199,7 +199,7 @@ declare -a PASS_ENV=()
 WORKER_ENV_FILE=''
 MANAGED_ENV=' HOME HF_HUB_OFFLINE CUDA_DEVICE_ORDER CUDA_VISIBLE_DEVICES TENSORFOLD_NO_UPDATE_CHECK TENSORFOLD_NO_LIVE
  TENSORFOLD_MEMORY_RESERVE_GIB TF_GLM_DENSE_BITS TF_GLM_HEAD_BITS TF_GLM_CLEAR_THINKING TF_GLM_RANK TF_GLM_WORLD TF_CUDA_DEVICE
- TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST TF_GLM_KV_SHARD TF_GLM_L2PF TF_EXTRA_EOS TF_THINK_OFF_SPLIT
+ TF_KV_PAGES TF_GLM_CE_EXCHANGE TF_GLM_ABSORB_MMA TF_GLM_W8A8 TF_GLM_HOST_CACHE_GIB TENSORFOLD_PREFILL_SHARE TENSORFOLD_PREFILL_BUDGET TF_PROMPT_CACHE_FIRST TF_GLM_KV_SHARD TF_GLM_L2PF TF_GLM_RANK_PACK TF_GLM_RANK_PACK_THREADS TF_GLM_RANK_PACK_VERIFY TF_EXTRA_EOS TF_THINK_OFF_SPLIT
  TF_ROCE TF_ROCE_MAX_KB TF_ROCE_HCA TF_BIN TF_REPO TF_REF
  NCCL_COMM_ID NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS '
 # The flags both ranks share. Everything that places a rank is added per rank, so the two fingerprints agree on the rest.
@@ -220,6 +220,10 @@ build_env_args() {
   [[ "$KV_SHARD" != 1 ]] || ENV_ARGS+=(-e "TF_GLM_KV_SHARD=1")
   # L2PF: each decode window's next weights read into L2 (both ranks must agree). Named either way: unset is on on GB10
   ENV_ARGS+=(-e "TF_GLM_L2PF=$L2PF")
+  # RANK_PACK: pre-sharded per-rank .tfrank GPU slab cache (built automatically on first miss)
+  if [[ "$RANK_PACK" == 1 ]]; then
+    ENV_ARGS+=(-e "TF_GLM_RANK_PACK=/rankpack" -e "TF_GLM_RANK_PACK_THREADS=$RANK_PACK_THREADS" -e "TF_GLM_RANK_PACK_VERIFY=$RANK_PACK_VERIFY")
+  fi
   # EXTRA_EOS: engine patch 0120 ends a reply at these tokens too (both ranks alike)
   [[ "$EXTRA_EOS" == none ]] || ENV_ARGS+=(-e "TF_EXTRA_EOS=$EXTRA_EOS")
   # THINK_OFF_SPLIT: engine patch 0121 moves a thinking-off draft closed by </think> into reasoning_content
@@ -414,9 +418,12 @@ launch() {
   show_ranks
   if [[ "$DRY_RUN" != 1 ]]; then
     mkdir -p "$RUN_LOG_DIR" "$CACHE_DIR/home" "$CACHE_DIR/learn"
+    [[ "$RANK_PACK" != 1 ]] || mkdir -p "$RANK_PACK_DIR"
     ln -sfn -- "$RUN_LOG_DIR" "$LOG_DIR/current"
     wssh mkdir -p "$WORKER_CACHE_DIR/home" "$WORKER_STATE_DIR" \
       || fail E_START "Could not create $WORKER_CACHE_DIR on $(worker_host). It defaults to this Spark's home; when the logins differ, set WORKER_CACHE_DIR to a path under $(worker_host)'s own home in local.sh."
+    [[ "$RANK_PACK" != 1 ]] || wssh mkdir -p "$WORKER_RANK_PACK_DIR" \
+      || fail E_START "Could not create $WORKER_RANK_PACK_DIR on $(worker_host)."
     # With different ids, a folder an earlier rank made in its HOME under this Spark's ids stops rank 1 with only AccessDenied.
     if [[ -n "$worker_ug" && "$worker_ug" != "$CONTAINER_USER" ]]; then
       unwritable=$(wssh find "$WORKER_CACHE_DIR/home" -type d ! -writable -print -quit 2>/dev/null) || true
@@ -440,6 +447,7 @@ launch() {
   wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${worker_user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}"
     "${WORKER_MOUNTS[@]}" -v "$WORKER_CACHE_DIR:/state")
+  [[ "$RANK_PACK" != 1 ]] || wcmd+=(-v "$WORKER_RANK_PACK_DIR:/rankpack")
   [[ -z "$TEMPLATE_FILE" ]] || wcmd+=(-v "$WORKER_TEMPLATE:/templates/chat_template.jinja:ro")
   wcmd+=(--entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")
   if [[ "$DRY_RUN" == 1 ]]; then
@@ -456,6 +464,7 @@ launch() {
   [[ "$DRAFTER" != dflash2 ]] || mounts+=(-v "$DFLASH2_DIR:/dflash2:ro")
   [[ -z "$TEMPLATE_FILE" ]] || mounts+=(-v "$TEMPLATE_FILE:/templates/chat_template.jinja:ro")
   mounts+=(-v "$CACHE_DIR:/state")
+  [[ "$RANK_PACK" != 1 ]] || mounts+=(-v "$RANK_PACK_DIR:/rankpack")
   cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-spark --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
     --entrypoint "$TF_BIN" "$IMAGE" serve /model "${SERVE_ARGS[@]}")

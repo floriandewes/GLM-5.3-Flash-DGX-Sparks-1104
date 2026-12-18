@@ -152,6 +152,15 @@ MODEL_REVISION="${MODEL_REVISION:-$_rev}"
 MODEL_DIR="${MODEL_DIR:-$DATA_DIR/$_dir}"
 unset _id _dir _rev
 WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
+# Pre-sharded GPU slab weight packs (.tfrank): rank 0 writes/reads rank0of2.tfrank and rank 1
+# writes/reads rank1of2.tfrank in parallel (~84 GiB per Spark) for ~4x faster startup and unpark.
+# Defaults beside MODEL_DIR (${MODEL_DIR%/}.tfrank); override in scripts/local.sh (e.g. under ~/.cache)
+# to keep packs on fast local NVMe. Set RANK_PACK=0 to disable.
+RANK_PACK="${RANK_PACK:-1}"
+RANK_PACK_DIR="${RANK_PACK_DIR:-${MODEL_DIR%/}.tfrank}"
+WORKER_RANK_PACK_DIR="${WORKER_RANK_PACK_DIR:-${WORKER_MODEL_DIR%/}.tfrank}"
+RANK_PACK_THREADS="${RANK_PACK_THREADS:-8}"
+RANK_PACK_VERIFY="${RANK_PACK_VERIFY:-0}"
 # HF_TOKEN from scripts/local.sh or .env reaches the hf CLI only when exported. It is never passed to the ranks.
 [[ -z "${HF_TOKEN:-}" ]] || export HF_TOKEN
 DFLASH2_ID="${DFLASH2_ID:-incoai/GLM-5.3-Flash-DFlash2}"          # CC BY-NC-ND 4.0: non-commercial

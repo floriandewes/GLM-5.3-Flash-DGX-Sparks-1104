@@ -103,6 +103,7 @@ RUN shopt -s nullglob \
       echo "apply ${p##*/}"; git apply --check "${p}" && git apply "${p}" || exit 1; \
     done \
  && zig test zig/src/server/rank_park_policy.zig \
+ && zig test -lc zig/src/families/glm/rank_pack_format.zig \
  && echo "${#patches[@]} engine patch(es) applied" \
  && git status --short | sed -n '1,50p'
 

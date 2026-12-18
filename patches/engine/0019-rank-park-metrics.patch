@@ -1,0 +1,57 @@
+diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
+index 802a3aa..0a54b26 100644
+--- a/zig/src/server/rank_park.zig
++++ b/zig/src/server/rank_park.zig
+@@ -63,13 +63,29 @@ pub fn finish(g: Guard) void {
+     lockRelease(holderName());
+ }
+ 
++fn activeMask(raw: u32) u32 {
++    const need = neededMask() catch @as(u32, 3);
++    return raw & need;
++}
++
++pub fn writeMetrics(srv: *Server, w: *std.Io.Writer) !void {
++    if (env("TF_PARK_RANK_NODES").len == 0) return;
++    const host = hostOf(srv);
++    const mask = activeMask(host.residentBits());
++    const parked: u32 = if (mask == 0) 1 else 0;
++    try w.print("# HELP tensorfold:parked 1 when model weights are parked (shed from GPU), 0 when resident.\n# TYPE tensorfold:parked gauge\ntensorfold:parked {d}\n# HELP tensorfold:resident_mask Bitmask of resident TP ranks (0 when parked).\n# TYPE tensorfold:resident_mask gauge\ntensorfold:resident_mask {d}\n", .{ parked, mask });
++}
++
+ pub fn resident(srv: *Server, conn: *Conn, a: Allocator) void {
+     _ = a;
+     if (!gate(conn)) return;
+     const host = hostOf(srv);
++    const mask = activeMask(host.residentBits());
++    const parked = mask == 0;
+     var buf: [512]u8 = undefined;
+-    const body = std.fmt.bufPrint(&buf, "{{\"resident_mask\":{d},\"generating\":{d},\"lock\":{s}}}", .{
+-        host.residentBits(),
++    const body = std.fmt.bufPrint(&buf, "{{\"resident_mask\":{d},\"parked\":{s},\"generating\":{d},\"lock\":{s}}}", .{
++        mask,
++        if (parked) "true" else "false",
+         srv.generating.load(.seq_cst),
+         if (lockHeld()) "true" else "false",
+     }) catch return;
+@@ -107,7 +123,7 @@ pub fn postPark(srv: *Server, conn: *Conn, a: Allocator, reload: bool) void {
+     var buf: [256]u8 = undefined;
+     const reply = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"mask\":{d},\"resident_mask\":{d},\"mem_available\":{d}}}", .{
+         mask,
+-        host.residentBits(),
++        activeMask(host.residentBits()),
+         memAvailable(),
+     }) catch return;
+     conn.sendJson(200, reply);
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index 126b1ce..67ca27b 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -217,6 +217,7 @@ pub fn metrics(srv: *Server, conn: *Conn, a: Allocator) void {
+     }
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = srv.config.served_name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return;
++    @import("rank_park.zig").writeMetrics(srv, &out.writer) catch return;
+     const body = out.written();
+     conn.startResponse(200, null) catch return;
+     conn.addHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8") catch return;
